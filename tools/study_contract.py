@@ -323,13 +323,17 @@ def validate(path, now=None):
     qreview = review_plan(path, now=now)
     from local_heatmap_poc import estimate_scan_cost
     estimate=estimate_scan_cost(settings['grid_size']**2*len(selected),settings['depth'],settings['method'])
+    # The grouping receipt field exists only for the grouping-table
+    # mechanism. Legacy receipts (selected-only and the exact-binding
+    # recovered study) omit it entirely, byte-identical to the adopted
+    # pin; the collector's absent-field path verifies those studies.
     _grouping={'mechanism':grouping_mechanism,
                'table_version':table_version,'table_digest':table_digest,
-               'frozen_plan_sha256':(table_entry['frozen_plan_sha256'] if table_entry is not None else (TIER1_GROUPED_BINDING['frozen_plan_sha256'] if grouping_mechanism=='legacy-exact' else None)),
-               'lane_id':(table_entry['lane_id'] if table_entry is not None else ('vallejo-t1-mobile-android-ALL' if grouping_mechanism=='legacy-exact' else None))}
+               'frozen_plan_sha256':table_entry['frozen_plan_sha256'] if table_entry is not None else None,
+               'lane_id':table_entry['lane_id'] if table_entry is not None else None}
     return plan,{'status':'plan_ready','plan_sha256':digest(path),'selected_queries':[q['query'] for q in selected],
                  'validated_queries':[q['query'] for q in validated],
-                 'grouped_queries':[q['query'] for q in grouped],'grouping':_grouping,
+                 'grouped_queries':[q['query'] for q in grouped],**({'grouping':_grouping} if grouping_mechanism=='tier1-grouping-table/v1' else {}),
                  'profile_review':profile,'query_review':qreview,
                  'selected_themes':[dict(q['theme'],query=q['query']) for q in selected],
                  'scope':'focused' if len(selected)<3 else 'standard','selection':selection,
