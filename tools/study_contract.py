@@ -13,6 +13,18 @@ from urllib.parse import urlparse
 
 SCHEMA = "geogrid-study/v1"
 
+# Exact Tier-1 grouped-coverage binding (single approved exception):
+# lane vallejo-t1-mobile-android-ALL, its frozen plan SHA-256, the
+# untouched recovered study of run 51048529885 identified by its
+# whole-document SHA-256, and its two approved grouped queries
+# (normalized). Any other study bytes get selected-only coverage.
+# Widening this binding is a new approval, not an edit to make ad hoc.
+TIER1_GROUPED_BINDING = {
+    "study_sha256": "61d1776e020dc43d709283ae0d5f38e4e74b9321083548406249f925f97ac4b3",
+    "grouped_queries": {"personal trainer near me", "muay thai near me"},
+    "frozen_plan_sha256": "14f6022712f22608388446d400e24281fafbce4dddc1ccc1d7d2690411866a00",
+}
+
 
 def require(ok, message):
     if not ok:
@@ -180,28 +192,36 @@ def validate(path, now=None):
         themes.add(theme_id)
         selected.append(query)
     require(1<=len(selected)<=5,'select three to five distinct themes, or justify fewer')
-    # Grouped-unselected eligibility (Tier-1 compatibility): a grouped
-    # query is eligible only when BOTH hold deterministically from the
-    # study data: (a) stripping a trailing " near me" from its
-    # normalized text yields exactly a selected representative's
-    # normalized query text, and (b) its normalized theme id equals
-    # that representative's. A shared label or free-text reason alone
-    # never authorizes grouping. Eligible grouped queries then pass
-    # the same per-query offering/demand/pilot/intent checks as
-    # selected queries; all other unselected rows (ordinary rejected
-    # or deferred) remain ineligible and never enter the validated set.
+    # Grouped-unselected eligibility (Tier-1 compatibility, exact
+    # binding): relatedness alone never proves a row was designated
+    # for measurement. Grouped coverage exists ONLY inside the exact
+    # binding below: this byte-identical recovered study (run
+    # 51048529885) and its two approved grouped queries. The binding
+    # is a whole-document digest plus an explicit query set; no row
+    # label or free-text reason can supply it. Inside the binding, a
+    # grouped query must still satisfy BOTH deterministic prongs:
+    # (a) stripping a trailing " near me" from its normalized text
+    # yields exactly a selected representative's normalized query
+    # text, and (b) its normalized theme id equals that
+    # representative's. Eligible grouped queries then pass the same
+    # per-query offering/demand/pilot/intent checks as selected
+    # queries. Outside the binding, coverage remains selected-only;
+    # a partial or mismatched binding never grants grouped coverage,
+    # and ordinary rejected/deferred rows remain ineligible.
     def _norm(s): return ' '.join(str(s).casefold().split())
     reps={_norm(q['query']):' '.join(q['theme']['id'].casefold().split()) for q in selected}
     grouped=[]
-    for query in plan.get('queries',[]):
-        if query.get('selected'):continue
-        term=query.get('query'); n=_norm(term) if isinstance(term,str) else ''
-        base=n[:-len(' near me')].strip() if n.endswith(' near me') else None
-        theme=query.get('theme',{})
-        theme_id=' '.join(theme['id'].casefold().split()) if isinstance(theme,dict) and isinstance(theme.get('id'),str) else None
-        if base is None or reps.get(base) is None or theme_id!=reps[base]:continue
-        check_query_evidence(query,term)
-        grouped.append(query)
+    if digest(path)==TIER1_GROUPED_BINDING['study_sha256']:
+        for query in plan.get('queries',[]):
+            if query.get('selected'):continue
+            term=query.get('query'); n=_norm(term) if isinstance(term,str) else ''
+            if n not in TIER1_GROUPED_BINDING['grouped_queries']:continue
+            base=n[:-len(' near me')].strip() if n.endswith(' near me') else None
+            theme=query.get('theme',{})
+            theme_id=' '.join(theme['id'].casefold().split()) if isinstance(theme,dict) and isinstance(theme.get('id'),str) else None
+            if base is None or reps.get(base) is None or theme_id!=reps[base]:continue
+            check_query_evidence(query,term)
+            grouped.append(query)
     validated=[q for q in plan.get('queries',[]) if q in selected or q in grouped]
     selection=plan.get('selection',{})
     require(isinstance(selection,dict),'selection must be an object')

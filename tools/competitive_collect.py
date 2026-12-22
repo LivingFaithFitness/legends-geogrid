@@ -122,6 +122,7 @@ def adapt_plan(raw_plan: dict[str, Any], phase_filter: int | None = None) -> dic
 def validate_lineage(
     adapted: dict[str, Any],
     study_plan_path: str | Path | None = None,
+    frozen_plan_sha256: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Validate researched study plan source lineage via study_contract / tools/study.py."""
     target_sp = study_plan_path or adapted.get("source_study_plan")
@@ -155,6 +156,19 @@ def validate_lineage(
         validated = receipt.get("selected_queries") if isinstance(receipt, dict) else None
     if validated is None:
         validated = [q["query"] for q in (sp_data.get("queries") or []) if q.get("selected")]
+    # Grouped coverage is confined to the exact Tier-1 binding: if the
+    # receipt claims any grouped query, the study bytes, grouped set,
+    # and frozen plan must all match the single approved exception.
+    # A partial or mismatched binding never counts grouped queries as
+    # covered (defense in depth behind the validator's own binding).
+    grouped = receipt.get("grouped_queries") if isinstance(receipt, dict) else None
+    if grouped:
+        from study_contract import TIER1_GROUPED_BINDING as _BIND
+        _gnorm = {str(q).strip().lower() for q in grouped}
+        if (receipt.get("plan_sha256") != _BIND["study_sha256"]
+                or _gnorm != set(_BIND["grouped_queries"])
+                or frozen_plan_sha256 != _BIND["frozen_plan_sha256"]):
+            raise ValueError("Grouped coverage outside the exact Tier-1 lane/study/plan binding")
     sp_queries = {str(q).strip().lower() for q in validated}
     for q in adapted["queries"]:
         if q["query"].strip().lower() not in sp_queries:
@@ -228,7 +242,7 @@ def collect(
     if execute and s["method"] == "live" and not allow_live:
         raise ValueError("Live requires explicit user choice and --allow-live; use Standard queue by default")
     endpoint = POST_ENDPOINT if s["method"] == "standard" else ENDPOINT
-    sp_data, sp_receipt = validate_lineage(adapted, study_plan_path)
+    sp_data, sp_receipt = validate_lineage(adapted, study_plan_path, frozen_plan_sha256=digest(plan_file))
 
     out_path = Path(output_dir).resolve()
     ledger_file = out_path / "collection-ledger.jsonl"
