@@ -145,10 +145,20 @@ def validate_lineage(
         if abs(float(b_plan[key]) - float(b_sp[key])) > 0.000001:
             raise ValueError(f"{key} mismatch with study plan")
 
-    sp_queries = {q["query"].strip().lower() for q in (sp_data.get("queries") or []) if q.get("selected")}
+    # Coverage is checked against the validator's validated query set
+    # (selected representatives + validly grouped queries that passed
+    # full evidence validation), never raw study rows, free-text
+    # reasons, or selected representatives alone. Receipts from a
+    # validator without a validated set fall back to selected only.
+    validated = receipt.get("validated_queries") if isinstance(receipt, dict) else None
+    if validated is None:
+        validated = receipt.get("selected_queries") if isinstance(receipt, dict) else None
+    if validated is None:
+        validated = [q["query"] for q in (sp_data.get("queries") or []) if q.get("selected")]
+    sp_queries = {str(q).strip().lower() for q in validated}
     for q in adapted["queries"]:
         if q["query"].strip().lower() not in sp_queries:
-            raise ValueError(f"Query '{q['query']}' not found among selected queries in study plan")
+            raise ValueError(f"Query '{q['query']}' not found among validated queries in study plan")
 
     return sp_data, receipt
 

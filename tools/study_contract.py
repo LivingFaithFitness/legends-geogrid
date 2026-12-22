@@ -131,12 +131,8 @@ def validate(path, now=None):
     require(settings.get('device') in ('desktop','mobile'),'device required')
     require(type(settings.get('search_this_area'))==bool,'search_this_area required')
     for k in ('language_code','se_domain','geography_reason','decision'):nonempty(settings.get(k),k)
-    selected=[];seen=set(); shared_points=None; themes=set()
-    for query in plan.get('queries',[]):
-        term=nonempty(query.get('query'),'query');require(term.casefold() not in seen,'duplicate query');seen.add(term.casefold())
-        require(type(query.get('selected'))==bool,'selection must be explicit')
-        nonempty(query.get('reason'),'selection/rejection reason')
-        if not query['selected']:continue
+    selected=[];seen=set(); shared_points=[None]; themes=set()
+    def check_query_evidence(query,term):
         require(query.get('role') in ('category','service','product','user_requested'),'nonbrand query role required')
         refs=query.get('offering_evidence',[]);require(refs,'offering evidence required')
         for ref in refs:cite(ref,{'gbp'} if restricted else {'website','gbp'})
@@ -164,8 +160,8 @@ def validate(path, now=None):
             require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
             points.add((lat,lng))
         require(len(points)>=3,'pilot origins must be distinct')
-        if shared_points is None: shared_points=points
-        require(points==shared_points,'selected queries need shared pilot origins')
+        if shared_points[0] is None: shared_points[0]=points
+        require(points==shared_points[0],'selected queries need shared pilot origins')
         reviews=query.get('intent_evidence',[]);require(reviews,'intent assessment needs returned-result citations')
         for ref in reviews:
             require(cite(ref,{'maps_probe'}) in pilot,'intent evidence must come from this query pilot')
@@ -173,11 +169,40 @@ def validate(path, now=None):
         require(isinstance(theme,dict),'theme must be an object')
         for key in ('id','label','customer_need','distinct_value'):
             nonempty(theme.get(key),'theme.'+key)
-        theme_id=' '.join(theme['id'].casefold().split())
+        return ' '.join(theme['id'].casefold().split())
+    for query in plan.get('queries',[]):
+        term=nonempty(query.get('query'),'query');require(term.casefold() not in seen,'duplicate query');seen.add(term.casefold())
+        require(type(query.get('selected'))==bool,'selection must be explicit')
+        nonempty(query.get('reason'),'selection/rejection reason')
+        if not query['selected']:continue
+        theme_id=check_query_evidence(query,term)
         require(theme_id not in themes,'one representative query per distinct theme; merge duplicate themes')
         themes.add(theme_id)
         selected.append(query)
     require(1<=len(selected)<=5,'select three to five distinct themes, or justify fewer')
+    # Grouped-unselected eligibility (Tier-1 compatibility): a grouped
+    # query is eligible only when BOTH hold deterministically from the
+    # study data: (a) stripping a trailing " near me" from its
+    # normalized text yields exactly a selected representative's
+    # normalized query text, and (b) its normalized theme id equals
+    # that representative's. A shared label or free-text reason alone
+    # never authorizes grouping. Eligible grouped queries then pass
+    # the same per-query offering/demand/pilot/intent checks as
+    # selected queries; all other unselected rows (ordinary rejected
+    # or deferred) remain ineligible and never enter the validated set.
+    def _norm(s): return ' '.join(str(s).casefold().split())
+    reps={_norm(q['query']):' '.join(q['theme']['id'].casefold().split()) for q in selected}
+    grouped=[]
+    for query in plan.get('queries',[]):
+        if query.get('selected'):continue
+        term=query.get('query'); n=_norm(term) if isinstance(term,str) else ''
+        base=n[:-len(' near me')].strip() if n.endswith(' near me') else None
+        theme=query.get('theme',{})
+        theme_id=' '.join(theme['id'].casefold().split()) if isinstance(theme,dict) and isinstance(theme.get('id'),str) else None
+        if base is None or reps.get(base) is None or theme_id!=reps[base]:continue
+        check_query_evidence(query,term)
+        grouped.append(query)
+    validated=[q for q in plan.get('queries',[]) if q in selected or q in grouped]
     selection=plan.get('selection',{})
     require(isinstance(selection,dict),'selection must be an object')
     nonempty(selection.get('coverage_summary'),'selection coverage_summary')
@@ -201,6 +226,8 @@ def validate(path, now=None):
     from local_heatmap_poc import estimate_scan_cost
     estimate=estimate_scan_cost(settings['grid_size']**2*len(selected),settings['depth'],settings['method'])
     return plan,{'status':'plan_ready','plan_sha256':digest(path),'selected_queries':[q['query'] for q in selected],
+                 'validated_queries':[q['query'] for q in validated],
+                 'grouped_queries':[q['query'] for q in grouped],
                  'profile_review':profile,'query_review':qreview,
                  'selected_themes':[dict(q['theme'],query=q['query']) for q in selected],
                  'scope':'focused' if len(selected)<3 else 'standard','selection':selection,
