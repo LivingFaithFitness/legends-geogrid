@@ -1,0 +1,372 @@
+{
+  "schema": "tier1-grouping-table/v1",
+  "version": 1,
+  "entries": [
+    {
+      "lane_id": "vallejo-t1-mobile-android-ALL",
+      "frozen_plan_sha256": "14f6022712f22608388446d400e24281fafbce4dddc1ccc1d7d2690411866a00",
+      "market_id": "vallejo",
+      "tier": 1,
+      "device": "mobile",
+      "os": "android",
+      "representatives": [
+        {
+          "query_id": "q1",
+          "query": "Muay Thai",
+          "theme_id": "muay-thai-training"
+        },
+        {
+          "query_id": "q2",
+          "query": "Boxing lessons",
+          "theme_id": "boxing-lessons"
+        },
+        {
+          "query_id": "q3",
+          "query": "Personal trainer",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q4",
+          "query": "martial arts near me",
+          "theme_id": "martial-arts"
+        }
+      ],
+      "grouped": [
+        {
+          "query_id": "q5",
+          "query": "personal trainer near me",
+          "representative_query_id": "q3",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q6",
+          "query": "muay thai near me",
+          "representative_query_id": "q1",
+          "theme_id": "muay-thai-training"
+        }
+      ],
+      "approved_probe_origins": [
+        {
+          "origin_id": "vallejo-2c678de0da16",
+          "lat": 38.0657559,
+          "lng": -122.2019906
+        },
+        {
+          "origin_id": "vallejo-b9f17941e4db",
+          "lat": 38.0739929,
+          "lng": -122.1996104
+        },
+        {
+          "origin_id": "vallejo-27e803ec4b1c",
+          "lat": 38.0757419,
+          "lng": -122.2027456
+        }
+      ]
+    },
+    {
+      "lane_id": "vallejo-t1-mobile-ios-ALL",
+      "frozen_plan_sha256": "780a6ff08fe27799079c99cd7b7ad6b70d57e3258251a62bd6c43f8aacc42776",
+      "market_id": "vallejo",
+      "tier": 1,
+      "device": "mobile",
+      "os": "ios",
+      "representatives": [
+        {
+          "query_id": "q1",
+          "query": "Muay Thai",
+          "theme_id": "muay-thai-training"
+        },
+        {
+          "query_id": "q2",
+          "query": "Boxing lessons",
+          "theme_id": "boxing-lessons"
+        },
+        {
+          "query_id": "q3",
+          "query": "Personal trainer",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q4",
+          "query": "martial arts near me",
+          "theme_id": "martial-arts"
+        }
+      ],
+      "grouped": [
+        {
+          "query_id": "q5",
+          "query": "personal trainer near me",
+          "representative_query_id": "q3",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q6",
+          "query": "muay thai near me",
+          "representative_query_id": "q1",
+          "theme_id": "muay-thai-training"
+        }
+      ],
+      "approved_probe_origins": [
+        {
+          "origin_id": "vallejo-2c678de0da16",
+          "lat": 38.0657559,
+          "lng": -122.2019906
+        },
+        {
+          "origin_id": "vallejo-b9f17941e4db",
+          "lat": 38.0739929,
+          "lng": -122.1996104
+        },
+        {
+          "origin_id": "vallejo-27e803ec4b1c",
+          "lat": 38.0757419,
+          "lng": -122.2027456
+        }
+      ]
+    },
+    {
+      "lane_id": "vallejo-t1-desktop-windows-ALL",
+      "frozen_plan_sha256": "80bec6d01614c5d87221bc7fd341815c2817be8bdcc69aaed552abe1bfa549ba",
+      "market_id": "vallejo",
+      "tier": 1,
+      "device": "desktop",
+      "os": "windows",
+      "representatives": [
+        {
+          "query_id": "q1",
+          "query": "Muay Thai",
+          "theme_id": "muay-thai-training"
+        },
+        {
+          "query_id": "q2",
+          "query": "Boxing lessons",
+          "theme_id": "boxing-lessons"
+        },
+        {
+          "query_id": "q3",
+          "query": "Personal trainer",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q4",
+          "query": "martial arts near me",
+          "theme_id": "martial-arts"
+        }
+      ],
+      "grouped": [
+        {
+          "query_id": "q5",
+          "query": "personal trainer near me",
+          "representative_query_id": "q3",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q6",
+          "query": "muay thai near me",
+          "representative_query_id": "q1",
+          "theme_id": "muay-thai-training"
+        }
+      ],
+      "approved_probe_origins": [
+        {
+          "origin_id": "vallejo-2c678de0da16",
+          "lat": 38.0657559,
+          "lng": -122.2019906
+        },
+        {
+          "origin_id": "vallejo-b9f17941e4db",
+          "lat": 38.0739929,
+          "lng": -122.1996104
+        },
+        {
+          "origin_id": "vallejo-27e803ec4b1c",
+          "lat": 38.0757419,
+          "lng": -122.2027456
+        }
+      ]
+    },
+    {
+      "lane_id": "american-canyon-t1-mobile-android-ALL",
+      "frozen_plan_sha256": "319a137474c6c49fd5d2aab52a10223a3ff295890013350e22a3da3e46dcf712",
+      "market_id": "american-canyon",
+      "tier": 1,
+      "device": "mobile",
+      "os": "android",
+      "representatives": [
+        {
+          "query_id": "q1",
+          "query": "Muay Thai",
+          "theme_id": "muay-thai-training"
+        },
+        {
+          "query_id": "q2",
+          "query": "Boxing lessons",
+          "theme_id": "boxing-lessons"
+        },
+        {
+          "query_id": "q3",
+          "query": "Personal trainer",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q4",
+          "query": "martial arts near me",
+          "theme_id": "martial-arts"
+        }
+      ],
+      "grouped": [
+        {
+          "query_id": "q5",
+          "query": "personal trainer near me",
+          "representative_query_id": "q3",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q6",
+          "query": "muay thai near me",
+          "representative_query_id": "q1",
+          "theme_id": "muay-thai-training"
+        }
+      ],
+      "approved_probe_origins": [
+        {
+          "origin_id": "american-canyon-f0e46b17bae2",
+          "lat": 38.158005,
+          "lng": -122.2338477
+        },
+        {
+          "origin_id": "american-canyon-d55724046ce1",
+          "lat": 38.158005,
+          "lng": -122.2379846
+        },
+        {
+          "origin_id": "american-canyon-251d6548baaa",
+          "lat": 38.160841,
+          "lng": -122.2317792
+        }
+      ]
+    },
+    {
+      "lane_id": "american-canyon-t1-mobile-ios-ALL",
+      "frozen_plan_sha256": "45ea66fa36b210165a294f4376c8adba94100f03bc0d943d5440735c0e0c084a",
+      "market_id": "american-canyon",
+      "tier": 1,
+      "device": "mobile",
+      "os": "ios",
+      "representatives": [
+        {
+          "query_id": "q1",
+          "query": "Muay Thai",
+          "theme_id": "muay-thai-training"
+        },
+        {
+          "query_id": "q2",
+          "query": "Boxing lessons",
+          "theme_id": "boxing-lessons"
+        },
+        {
+          "query_id": "q3",
+          "query": "Personal trainer",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q4",
+          "query": "martial arts near me",
+          "theme_id": "martial-arts"
+        }
+      ],
+      "grouped": [
+        {
+          "query_id": "q5",
+          "query": "personal trainer near me",
+          "representative_query_id": "q3",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q6",
+          "query": "muay thai near me",
+          "representative_query_id": "q1",
+          "theme_id": "muay-thai-training"
+        }
+      ],
+      "approved_probe_origins": [
+        {
+          "origin_id": "american-canyon-f0e46b17bae2",
+          "lat": 38.158005,
+          "lng": -122.2338477
+        },
+        {
+          "origin_id": "american-canyon-d55724046ce1",
+          "lat": 38.158005,
+          "lng": -122.2379846
+        },
+        {
+          "origin_id": "american-canyon-251d6548baaa",
+          "lat": 38.160841,
+          "lng": -122.2317792
+        }
+      ]
+    },
+    {
+      "lane_id": "american-canyon-t1-desktop-windows-ALL",
+      "frozen_plan_sha256": "d2b22e26f72efcf25b95c5d03b9f28c41133dfbd2a61eee30a5aa01ebf052c65",
+      "market_id": "american-canyon",
+      "tier": 1,
+      "device": "desktop",
+      "os": "windows",
+      "representatives": [
+        {
+          "query_id": "q1",
+          "query": "Muay Thai",
+          "theme_id": "muay-thai-training"
+        },
+        {
+          "query_id": "q2",
+          "query": "Boxing lessons",
+          "theme_id": "boxing-lessons"
+        },
+        {
+          "query_id": "q3",
+          "query": "Personal trainer",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q4",
+          "query": "martial arts near me",
+          "theme_id": "martial-arts"
+        }
+      ],
+      "grouped": [
+        {
+          "query_id": "q5",
+          "query": "personal trainer near me",
+          "representative_query_id": "q3",
+          "theme_id": "personal-training"
+        },
+        {
+          "query_id": "q6",
+          "query": "muay thai near me",
+          "representative_query_id": "q1",
+          "theme_id": "muay-thai-training"
+        }
+      ],
+      "approved_probe_origins": [
+        {
+          "origin_id": "american-canyon-f0e46b17bae2",
+          "lat": 38.158005,
+          "lng": -122.2338477
+        },
+        {
+          "origin_id": "american-canyon-d55724046ce1",
+          "lat": 38.158005,
+          "lng": -122.2379846
+        },
+        {
+          "origin_id": "american-canyon-251d6548baaa",
+          "lat": 38.160841,
+          "lng": -122.2317792
+        }
+      ]
+    }
+  ]
+}

@@ -163,11 +163,35 @@ def validate_lineage(
     # covered (defense in depth behind the validator's own binding).
     grouped = receipt.get("grouped_queries") if isinstance(receipt, dict) else None
     if grouped:
-        from study_contract import TIER1_GROUPED_BINDING as _BIND
-        _gnorm = {str(q).strip().lower() for q in grouped}
-        if (receipt.get("plan_sha256") != _BIND["study_sha256"]
-                or _gnorm != set(_BIND["grouped_queries"])
-                or frozen_plan_sha256 != _BIND["frozen_plan_sha256"]):
+        _grouping = receipt.get("grouping") if isinstance(receipt, dict) else None
+        _mechanism = _grouping.get("mechanism") if isinstance(_grouping, dict) else None
+        _gnorm = {" ".join(str(q).split()).lower() for q in grouped}
+        if _mechanism == "tier1-grouping-table/v1":
+            # Reusable mechanism, verified again at this boundary against
+            # the pinned table and the caller's ACTUAL frozen plan: exact
+            # plan identity, exact grouped set, table version/digest,
+            # and lane device/OS + market from the adapted frozen plan.
+            from study_contract import tier1_grouping_entry
+            _entry, _tver, _tdigest = tier1_grouping_entry(frozen_plan_sha256)
+            _settings = adapted.get("settings") or {}
+            _market = (adapted.get("raw_plan") or {}).get("market_id")
+            if (_entry is None
+                    or _grouping.get("frozen_plan_sha256") != frozen_plan_sha256
+                    or _grouping.get("lane_id") != _entry["lane_id"]
+                    or _grouping.get("table_version") != _tver
+                    or _grouping.get("table_digest") != _tdigest
+                    or _gnorm != {" ".join(str(g["query"]).split()).lower() for g in _entry["grouped"]}
+                    or _settings.get("device") != _entry["device"]
+                    or _settings.get("os") != _entry["os"]
+                    or _market != _entry["market_id"]):
+                raise ValueError("Grouped coverage outside the exact Tier-1 lane/study/plan binding")
+        elif _mechanism in (None, "legacy-exact"):
+            from study_contract import TIER1_GROUPED_BINDING as _BIND
+            if (receipt.get("plan_sha256") != _BIND["study_sha256"]
+                    or _gnorm != set(_BIND["grouped_queries"])
+                    or frozen_plan_sha256 != _BIND["frozen_plan_sha256"]):
+                raise ValueError("Grouped coverage outside the exact Tier-1 lane/study/plan binding")
+        else:
             raise ValueError("Grouped coverage outside the exact Tier-1 lane/study/plan binding")
     sp_queries = {str(q).strip().lower() for q in validated}
     for q in adapted["queries"]:

@@ -35,6 +35,30 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+# Tier-1 grouping table (reusable grouped-coverage mechanism): the
+# versioned per-lane designations approved for grouped measurement.
+# Loaded from the pinned file beside this module; studies bind its
+# digest, so an unknown plan or a mismatched table cannot grant
+# grouped coverage. Adding a lane is a reviewed table version.
+TIER1_GROUPING_TABLE_PATH = Path(__file__).resolve().parent / "tier1_grouping_table.json"
+
+
+def load_tier1_grouping_table():
+    raw = TIER1_GROUPING_TABLE_PATH.read_bytes()
+    doc = json.loads(raw)
+    require(doc.get("schema") == "tier1-grouping-table/v1", "unsupported grouping table schema")
+    require(type(doc.get("version")) == int, "grouping table version required")
+    return doc, hashlib.sha256(raw).hexdigest()
+
+
+def tier1_grouping_entry(frozen_plan_sha256):
+    doc, table_digest = load_tier1_grouping_table()
+    for entry in doc.get("entries", []):
+        if entry.get("frozen_plan_sha256") == frozen_plan_sha256:
+            return entry, doc["version"], table_digest
+    return None, doc["version"], table_digest
+
+
 def number(value, low, high, name):
     require(type(value) in (int, float) and math.isfinite(value) and low <= value <= high, name+" out of range")
     return value
@@ -143,6 +167,25 @@ def validate(path, now=None):
     require(settings.get('device') in ('desktop','mobile'),'device required')
     require(type(settings.get('search_this_area'))==bool,'search_this_area required')
     for k in ('language_code','se_domain','geography_reason','decision'):nonempty(settings.get(k),k)
+    # Grouping mechanism (tier1-grouping-table/v1): a study carrying a
+    # lane_binding or any coverage_disposition is verified against the
+    # pinned per-lane table before any query can gain grouped coverage.
+    # The binding is structural: exact frozen-plan identity, table
+    # version+digest, and lane device/OS. Probe-bound provenance below
+    # (envelope device/os and requested coordinates) must then match
+    # that lane independently of this study metadata.
+    lane_binding=plan.get('lane_binding')
+    table_entry=None; table_version=None; table_digest=None
+    _has_disposition=any(isinstance(q,dict) and 'coverage_disposition' in q for q in plan.get('queries',[]))
+    if lane_binding is not None or _has_disposition:
+        require(isinstance(lane_binding,dict),'lane_binding required for the grouping-table mechanism')
+        _gt=lane_binding.get('grouping_table',{})
+        table_entry,table_version,table_digest=tier1_grouping_entry(lane_binding.get('frozen_plan_sha256'))
+        require(isinstance(_gt,dict) and _gt.get('schema')=='tier1-grouping-table/v1' and _gt.get('version')==table_version and _gt.get('digest')==table_digest,'grouping table binding mismatch')
+        require(table_entry is not None,'unknown frozen plan for grouped coverage')
+        require(lane_binding.get('market_id')==table_entry['market_id'] and lane_binding.get('tier')==table_entry['tier'] and lane_binding.get('device')==table_entry['device'] and lane_binding.get('os')==table_entry['os'],'lane binding does not match grouping table entry')
+        require(settings.get('device')==table_entry['device'],'study device does not match lane')
+        require(settings.get('os')==table_entry['os'],'study os does not match lane')
     selected=[];seen=set(); shared_points=[None]; themes=set()
     def check_query_evidence(query,term):
         require(query.get('role') in ('category','service','product','user_requested'),'nonbrand query role required')
@@ -168,10 +211,15 @@ def validate(path, now=None):
             require(abs(lat-business['lat'])<1 and abs(lng-business['lng'])<1,'pilot is in a different market')
             require(coordinate[2].rstrip('z')==str(settings['zoom']),'pilot zoom mismatch')
             require(data.get('device')==settings['device'] and data.get('search_this_area')==settings['search_this_area'],'pilot settings mismatch')
+            if table_entry is not None:
+                require(data.get('os')==table_entry['os'],'pilot os mismatch')
             require(data.get('depth')==settings['depth'],'pilot depth mismatch')
             require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
             points.add((lat,lng))
         require(len(points)>=3,'pilot origins must be distinct')
+        if table_entry is not None:
+            _approved={(float(o['lat']),float(o['lng'])) for o in table_entry['approved_probe_origins']}
+            require(len(points)==len(_approved) and all(any(abs(_p[0]-_a[0])<1e-6 and abs(_p[1]-_a[1])<1e-6 for _a in _approved) for _p in points),'pilot origins are not the approved lane origins')
         if shared_points[0] is None: shared_points[0]=points
         require(points==shared_points[0],'selected queries need shared pilot origins')
         reviews=query.get('intent_evidence',[]);require(reviews,'intent assessment needs returned-result citations')
@@ -188,6 +236,10 @@ def validate(path, now=None):
         nonempty(query.get('reason'),'selection/rejection reason')
         if not query['selected']:continue
         theme_id=check_query_evidence(query,term)
+        if table_entry is not None:
+            require(query.get('coverage_disposition')=='selected_representative','selected query disposition mismatch')
+            _reps={(r['query_id'],r['query'],' '.join(r['theme_id'].casefold().split())) for r in table_entry['representatives']}
+            require((query.get('query_id'),term,theme_id) in _reps,'selected query is not an approved representative for this lane')
         require(theme_id not in themes,'one representative query per distinct theme; merge duplicate themes')
         themes.add(theme_id)
         selected.append(query)
@@ -211,7 +263,33 @@ def validate(path, now=None):
     def _norm(s): return ' '.join(str(s).casefold().split())
     reps={_norm(q['query']):' '.join(q['theme']['id'].casefold().split()) for q in selected}
     grouped=[]
-    if digest(path)==TIER1_GROUPED_BINDING['study_sha256']:
+    grouping_mechanism='none'
+    if table_entry is not None:
+        # Reusable mechanism: eligibility comes only from the explicit
+        # structural designation matching an approved table row for
+        # this exact lane (query id + exact text + representative id +
+        # theme), with that representative selected. Related wording,
+        # a shared theme, or a free-text reason grants nothing, and
+        # rejected/deferred/absent dispositions never enter. Eligible
+        # rows still pass every per-query evidence check above.
+        grouping_mechanism='tier1-grouping-table/v1'
+        _rows={(g['query_id'],g['query'],g['representative_query_id'],' '.join(g['theme_id'].casefold().split())) for g in table_entry['grouped']}
+        _rep_theme={q.get('query_id'):' '.join(q['theme']['id'].casefold().split()) for q in selected}
+        for query in plan.get('queries',[]):
+            if query.get('selected'):continue
+            if query.get('coverage_disposition')!='grouped_measured':continue
+            term=query.get('query')
+            _gu=query.get('grouped_under',{})
+            theme=query.get('theme',{})
+            theme_id=' '.join(theme['id'].casefold().split()) if isinstance(theme,dict) and isinstance(theme.get('id'),str) else None
+            _key=(query.get('query_id'),term,_gu.get('representative_query_id') if isinstance(_gu,dict) else None,theme_id)
+            if _key not in _rows:continue
+            if not isinstance(_gu,dict) or ' '.join(str(_gu.get('theme_id','')).casefold().split())!=theme_id:continue
+            if _rep_theme.get(_key[2])!=theme_id:continue
+            check_query_evidence(query,term)
+            grouped.append(query)
+    elif digest(path)==TIER1_GROUPED_BINDING['study_sha256']:
+        grouping_mechanism='legacy-exact'
         for query in plan.get('queries',[]):
             if query.get('selected'):continue
             term=query.get('query'); n=_norm(term) if isinstance(term,str) else ''
@@ -245,9 +323,13 @@ def validate(path, now=None):
     qreview = review_plan(path, now=now)
     from local_heatmap_poc import estimate_scan_cost
     estimate=estimate_scan_cost(settings['grid_size']**2*len(selected),settings['depth'],settings['method'])
+    _grouping={'mechanism':grouping_mechanism,
+               'table_version':table_version,'table_digest':table_digest,
+               'frozen_plan_sha256':(table_entry['frozen_plan_sha256'] if table_entry is not None else (TIER1_GROUPED_BINDING['frozen_plan_sha256'] if grouping_mechanism=='legacy-exact' else None)),
+               'lane_id':(table_entry['lane_id'] if table_entry is not None else ('vallejo-t1-mobile-android-ALL' if grouping_mechanism=='legacy-exact' else None))}
     return plan,{'status':'plan_ready','plan_sha256':digest(path),'selected_queries':[q['query'] for q in selected],
                  'validated_queries':[q['query'] for q in validated],
-                 'grouped_queries':[q['query'] for q in grouped],
+                 'grouped_queries':[q['query'] for q in grouped],'grouping':_grouping,
                  'profile_review':profile,'query_review':qreview,
                  'selected_themes':[dict(q['theme'],query=q['query']) for q in selected],
                  'scope':'focused' if len(selected)<3 else 'standard','selection':selection,
