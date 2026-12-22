@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -184,9 +185,36 @@ def validate(path, now=None):
         require(isinstance(_gt,dict) and _gt.get('schema')=='tier1-grouping-table/v1' and _gt.get('version')==table_version and _gt.get('digest')==table_digest,'grouping table binding mismatch')
         require(table_entry is not None,'unknown frozen plan for grouped coverage')
         require(lane_binding.get('market_id')==table_entry['market_id'] and lane_binding.get('tier')==table_entry['tier'] and lane_binding.get('device')==table_entry['device'] and lane_binding.get('os')==table_entry['os'],'lane binding does not match grouping table entry')
+        require(lane_binding.get('lane_id')==table_entry['lane_id'],'lane_id does not match grouping table entry')
         require(settings.get('device')==table_entry['device'],'study device does not match lane')
         require(settings.get('os')==table_entry['os'],'study os does not match lane')
+        _expected_rows=[(r['query_id'],r['query']) for r in table_entry['representatives']]+[(g['query_id'],g['query']) for g in table_entry['grouped']]
+        _actual_rows=[(q.get('query_id'),q.get('query')) if isinstance(q,dict) else (None,None) for q in plan.get('queries',[])]
+        require(_actual_rows==_expected_rows,'study queries do not exactly match the approved grouping-table map')
+        for _q in plan.get('queries',[]):
+            require('disposition' not in _q,'conflicting legacy disposition on grouping-table row')
     selected=[];seen=set(); shared_points=[None]; themes=set()
+    _table_pilot_sources=set(); _table_task_ids={}
+    def _provider_datetimes(doc):
+        values=[]
+        for task in doc.get('tasks',[]) if isinstance(doc,dict) else []:
+            if not isinstance(task,dict):continue
+            if 'datetime' in task:values.append(task.get('datetime'))
+            for entry in task.get('result',[]) or []:
+                if isinstance(entry,dict) and 'datetime' in entry:values.append(entry.get('datetime'))
+        return values
+    def _check_provider_datetimes(sid,doc):
+        for value in _provider_datetimes(doc):
+            require(isinstance(value,str) and bool(value.strip()),'provider datetime is malformed: '+sid)
+            try:stamp=datetime.fromisoformat(value.strip().replace('Z','+00:00'))
+            except ValueError:require(False,'provider datetime is malformed: '+sid)
+            require(stamp.tzinfo is not None,'provider datetime needs timezone: '+sid)
+            age=(now-stamp).total_seconds(); require(-300 <= age <= 30*86400,'provider datetime contradicts the freshness window: '+sid)
+            observed=datetime.fromisoformat(str(sources[sid].get('observed_at','')).replace('Z','+00:00'))
+            lag=(observed-stamp).total_seconds(); require(-300 <= lag <= 30*86400,'provider datetime contradicts the source observation time: '+sid)
+    if table_entry is not None:
+        for _sid,_source in sources.items():
+            if _source.get('kind') in ('maps_probe','demand','gbp','organic_probe'):_check_provider_datetimes(_sid,docs[_sid])
     def check_query_evidence(query,term):
         require(query.get('role') in ('category','service','product','user_requested'),'nonbrand query role required')
         refs=query.get('offering_evidence',[]);require(refs,'offering evidence required')
@@ -194,37 +222,74 @@ def validate(path, now=None):
         if query['role']=='user_requested':nonempty(query.get('user_instruction'),'user keyword provenance')
         demand_id=query.get('demand_source');require(demand_id in sources and sources[demand_id]['kind']=='demand','demand research required')
         demand_task=docs[demand_id]['tasks'][0]
-        require(term in demand_task.get('data',{}).get('keywords',[]),'demand request does not include query')
+        if table_entry is not None:
+            require(len(docs[demand_id].get('tasks',[]))==1,'demand evidence needs exactly one task')
+            _keywords=(demand_task.get('data',{}) or {}).get('keywords')
+            require(isinstance(_keywords,list) and all(isinstance(_kw,str) for _kw in _keywords),'demand keywords must be a list of strings')
+            require(term in _keywords,'demand request does not include query')
+        else:
+            require(term in demand_task.get('data',{}).get('keywords',[]),'demand request does not include query')
         nonempty(query.get('demand_scope'),'demand geography/time scope')
         nonempty(query.get('intent_assessment'),'intent assessment')
         nonempty(query.get('limitations'),'query limitations')
-        pilot=query.get('pilot_sources',[]);require(len(set(pilot))>=3,'at least three pilot origins required per selected query')
-        points=set()
+        pilot=query.get('pilot_sources',[])
+        if table_entry is not None:
+            require(isinstance(pilot,list) and len(pilot)==3 and len(set(pilot))==3,'exactly three distinct pilot tasks required per table query')
+        else:
+            require(len(set(pilot))>=3,'at least three pilot origins required per selected query')
+        points=set(); _exact_points=set()
         for pid in pilot:
             require(pid in sources and sources[pid]['kind']=='maps_probe','pilot evidence required')
+            if table_entry is not None:
+                require(pid not in _table_pilot_sources,'pilot task source is reused across table queries')
+                _table_pilot_sources.add(pid)
+                require(len(docs[pid].get('tasks',[]))==1,'pilot evidence needs exactly one task')
             task=docs[pid]['tasks'][0];data=task.get('data',{})
             require(data.get('keyword')==term,'pilot query mismatch')
+            if table_entry is not None:
+                for _entry in task.get('result',[]) or []:
+                    if isinstance(_entry,dict) and 'keyword' in _entry:require(_entry.get('keyword')==term,'pilot result keyword mismatch')
             require(data.get('language_code')==settings['language_code'],'pilot language mismatch')
             coordinate=str(data.get('location_coordinate','')).split(',')
             require(len(coordinate)==3,'pilot coordinates required')
-            lat,lng=float(coordinate[0]),float(coordinate[1]);number(lat,-85,85,'pilot latitude');number(lng,-180,180,'pilot longitude')
+            try:lat,lng=float(coordinate[0]),float(coordinate[1])
+            except ValueError:require(False,'pilot coordinates required')
+            number(lat,-85,85,'pilot latitude');number(lng,-180,180,'pilot longitude')
             require(abs(lat-business['lat'])<1 and abs(lng-business['lng'])<1,'pilot is in a different market')
             require(coordinate[2].rstrip('z')==str(settings['zoom']),'pilot zoom mismatch')
             require(data.get('device')==settings['device'] and data.get('search_this_area')==settings['search_this_area'],'pilot settings mismatch')
             if table_entry is not None:
                 require(data.get('os')==table_entry['os'],'pilot os mismatch')
+                require(data.get('device')==table_entry['device'],'pilot device mismatch')
+                require(coordinate[2]==f"{settings['zoom']}z",'pilot zoom mismatch')
+                try:_point=(Decimal(coordinate[0].strip()),Decimal(coordinate[1].strip()))
+                except InvalidOperation:require(False,'pilot coordinates required')
+                _exact_points.add(_point)
+                _tid=task.get('id') if task.get('id') not in (None,'') else task.get('task_id')
+                if _tid not in (None,''):
+                    _assignment=(term,_point,data.get('device'),data.get('os'))
+                    require(_table_task_ids.setdefault(str(_tid),_assignment)==_assignment,'provider task id assigned to incompatible tasks')
             require(data.get('depth')==settings['depth'],'pilot depth mismatch')
             require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
             points.add((lat,lng))
-        require(len(points)>=3,'pilot origins must be distinct')
         if table_entry is not None:
-            _approved={(float(o['lat']),float(o['lng'])) for o in table_entry['approved_probe_origins']}
-            require(len(points)==len(_approved) and all(any(abs(_p[0]-_a[0])<1e-6 and abs(_p[1]-_a[1])<1e-6 for _a in _approved) for _p in points),'pilot origins are not the approved lane origins')
+            _approved={(Decimal(f"{float(o['lat']):.7f}"),Decimal(f"{float(o['lng']):.7f}")) for o in table_entry['approved_probe_origins']}
+            require(_exact_points==_approved,'pilot origins are not the approved lane origins')
+        require(len(points)>=3,'pilot origins must be distinct')
         if shared_points[0] is None: shared_points[0]=points
         require(points==shared_points[0],'selected queries need shared pilot origins')
         reviews=query.get('intent_evidence',[]);require(reviews,'intent assessment needs returned-result citations')
         for ref in reviews:
-            require(cite(ref,{'maps_probe'}) in pilot,'intent evidence must come from this query pilot')
+            _cited=cite(ref,{'maps_probe'})
+            require(_cited in pilot,'intent evidence must come from this query pilot')
+            if table_entry is not None:
+                _tokens=[_t.replace('~1','/').replace('~0','~') for _t in str(ref.get('pointer','')).split('/')[1:]]
+                require(len(_tokens)>=6 and _tokens[0]=='tasks' and _tokens[1]=='0' and _tokens[2]=='result' and _tokens[3].isdigit() and _tokens[4]=='items' and _tokens[5].isdigit(),'intent citation must point to a returned result item')
+                _task=docs[_cited]['tasks'][0]
+                try:_result=_task['result'][int(_tokens[3])];_item=_result['items'][int(_tokens[5])]
+                except (KeyError,IndexError,TypeError):require(False,'intent citation must point to a returned result item')
+                require(isinstance(_result,dict) and isinstance(_item,dict),'intent citation must point to a returned result item')
+                if 'keyword' in _result:require(_result.get('keyword')==term,'pilot result keyword mismatch')
         theme=query.get('theme',{})
         require(isinstance(theme,dict),'theme must be an object')
         for key in ('id','label','customer_need','distinct_value'):
@@ -301,6 +366,12 @@ def validate(path, now=None):
             check_query_evidence(query,term)
             grouped.append(query)
     validated=[q for q in plan.get('queries',[]) if q in selected or q in grouped]
+    if table_entry is not None:
+        _all_probe_sources={_sid for _sid,_src in sources.items() if _src.get('kind')=='maps_probe'}
+        _row_probe_sources={_pid for _q in plan.get('queries',[]) if isinstance(_q,dict) for _pid in (_q.get('pilot_sources') or [])}
+        require(_all_probe_sources==_row_probe_sources,'grouping-table study carries an unattributed maps probe')
+        if len(grouped)==len(table_entry['grouped']):
+            require(len(_table_pilot_sources)==18,'grouping-table coverage needs exactly 18 attributable pilot tasks')
     selection=plan.get('selection',{})
     require(isinstance(selection,dict),'selection must be an object')
     nonempty(selection.get('coverage_summary'),'selection coverage_summary')

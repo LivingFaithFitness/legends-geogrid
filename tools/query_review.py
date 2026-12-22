@@ -223,6 +223,7 @@ def classify_query_decisions(
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
+    grouped_measured: list[dict[str, Any]] = []
 
     for idx, q in enumerate(plan.get("queries") or [], start=1):
         if not isinstance(q, dict):
@@ -230,7 +231,18 @@ def classify_query_decisions(
         term = str(q.get("query") or "").strip()
         reason = str(q.get("reason") or "").strip()
         disposition = str(q.get("disposition") or "").strip().lower()
-        if q.get("selected"):
+        if q.get("coverage_disposition") == "grouped_measured" and not q.get("selected"):
+            grouped_measured.append({
+                "query_id": q.get("query_id") or f"q{idx}",
+                "query": term,
+                "status": "grouped_measured",
+                "role": q.get("role"),
+                "theme_id": (q.get("theme") or {}).get("id"),
+                "theme_label": (q.get("theme") or {}).get("label"),
+                "reason": reason,
+                "grouped_under": q.get("grouped_under"),
+            })
+        elif q.get("selected"):
             demand_id = q.get("demand_source")
             demand_updated = None
             demand_location = None
@@ -288,6 +300,7 @@ def classify_query_decisions(
 
     return {
         "accepted": accepted,
+        **({"grouped_measured": grouped_measured} if grouped_measured else {}),
         "rejected": rejected,
         "deferred": deferred,
     }
