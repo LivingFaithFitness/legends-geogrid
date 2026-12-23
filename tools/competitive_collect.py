@@ -162,7 +162,22 @@ def validate_lineage(
     # A partial or mismatched binding never counts grouped queries as
     # covered (defense in depth behind the validator's own binding).
     grouped = receipt.get("grouped_queries") if isinstance(receipt, dict) else None
-    if grouped:
+    member_table = receipt.get("member_table") if isinstance(receipt, dict) else None
+    if member_table is not None:
+        # Tier-2: exact one-to-one membership in BOTH directions plus
+        # binding ties. Extras in the validated set refuse, not just
+        # missing scan queries. (Separate from the Tier-1 binding.)
+        from study_contract import tier2_table_digest
+        lane = receipt.get("tier2_lane") or {}
+        if frozen_plan_sha256 != lane.get("frozen_plan_sha256"):
+            raise ValueError("Tier-2 study is not bound to this frozen plan")
+        table = sp_data.get("tier2_member_table") or {}
+        if member_table.get("digest") != tier2_table_digest(table):
+            raise ValueError("Tier-2 member table digest mismatch at collector")
+        adapted_set = {q["query"] for q in adapted["queries"]}
+        if set(validated) != adapted_set or len(validated) != 17:
+            raise ValueError("Tier-2 collector membership is not exact in both directions")
+    elif grouped:
         from study_contract import TIER1_GROUPED_BINDING as _BIND
         _gnorm = {str(q).strip().lower() for q in grouped}
         if (receipt.get("plan_sha256") != _BIND["study_sha256"]

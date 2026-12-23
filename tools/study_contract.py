@@ -25,6 +25,69 @@ TIER1_GROUPED_BINDING = {
     "frozen_plan_sha256": "14f6022712f22608388446d400e24281fafbce4dddc1ccc1d7d2690411866a00",
 }
 
+TIER2_TABLE_VERSION = "tier2-member-table/v1"
+TIER2_HEADS = {"q1", "q7", "q8", "q15", "q17"}
+
+
+def _canon_bytes(value):
+    """Canonical JSON subset identical to the pilot binding tool."""
+    if value is None:
+        return b"null"
+    if value is True:
+        return b"true"
+    if value is False:
+        return b"false"
+    if type(value) is int:
+        return str(value).encode()
+    if type(value) is str:
+        return json.dumps(value, ensure_ascii=False).encode()
+    if isinstance(value, list):
+        return b"[" + b",".join(_canon_bytes(v) for v in value) + b"]"
+    if isinstance(value, dict):
+        items = []
+        for key in sorted(value):
+            require(type(key) is str, "canonical keys must be strings")
+            items.append(json.dumps(key, ensure_ascii=False).encode()
+                         + b":" + _canon_bytes(value[key]))
+        return b"{" + b",".join(items) + b"}"
+    require(False, "canonical JSON cannot encode this value")
+
+
+def tier2_table_digest(table):
+    return hashlib.sha256(_canon_bytes(
+        {"version": table["version"], "themes": table["themes"],
+         "rows": table["rows"]})).hexdigest()
+
+
+def load_tier2_table(plan):
+    """Return validated (rows_by_query, digest) or None for non-Tier-2."""
+    table = plan.get("tier2_member_table")
+    if table is None:
+        return None
+    require(isinstance(table, dict)
+            and table.get("version") == TIER2_TABLE_VERSION,
+            "tier2 member table version mismatch")
+    rows = table.get("rows") or []
+    themes = {t.get("theme_id") for t in table.get("themes") or []}
+    require(len(rows) == 17 and len({r.get("query") for r in rows}) == 17,
+            "tier2 member table must carry exactly 17 distinct members")
+    heads = {r["query_id"] for r in rows if r.get("head") is True}
+    require(heads == TIER2_HEADS, "tier2 member table heads are not the ruled five")
+    counts = {"current": 0, "planned": 0, "not-offered": 0}
+    for r in rows:
+        require(r.get("theme_id") in themes, "tier2 row theme unknown")
+        require(r.get("service_availability") in counts,
+                "tier2 row availability invalid")
+        counts[r["service_availability"]] += 1
+        want = "current-offering" if r["service_availability"] == "current" else "research"
+        require(r.get("evidence_role") == want, "tier2 row evidence role mismatch")
+    require(counts == {"current": 10, "planned": 5, "not-offered": 2},
+            "tier2 counts are not 10/5/2")
+    lane = plan.get("tier2_lane") or {}
+    require(isinstance(lane, dict) and lane.get("frozen_plan_sha256"),
+            "tier2 study must bind its frozen plan digest")
+    return {r["query"]: r for r in rows}, tier2_table_digest(table)
+
 
 def require(ok, message):
     if not ok:
@@ -143,11 +206,22 @@ def validate(path, now=None):
     require(settings.get('device') in ('desktop','mobile'),'device required')
     require(type(settings.get('search_this_area'))==bool,'search_this_area required')
     for k in ('language_code','se_domain','geography_reason','decision'):nonempty(settings.get(k),k)
+    t2 = load_tier2_table(plan)
+    t2_rows = t2[0] if t2 else None
     selected=[];seen=set(); shared_points=[None]; themes=set()
-    def check_query_evidence(query,term):
+    def check_query_evidence(query,term, evidence_role="current-offering",
+                             claim_mapping=None):
         require(query.get('role') in ('category','service','product','user_requested'),'nonbrand query role required')
-        refs=query.get('offering_evidence',[]);require(refs,'offering evidence required')
-        for ref in refs:cite(ref,{'gbp'} if restricted else {'website','gbp'})
+        refs=query.get('offering_evidence',[]) or []
+        if evidence_role == "research":
+            require(not refs, 'offering evidence forbidden for research terms')
+        else:
+            require(refs,'offering evidence required')
+            for ref in refs:cite(ref,{'gbp'} if restricted else {'website','gbp'})
+            if claim_mapping:
+                require(any(str(claim_mapping).casefold() in
+                            str(ref.get('quote','')).casefold() for ref in refs),
+                        'precise mapped claim not proven by offering citation')
         if query['role']=='user_requested':nonempty(query.get('user_instruction'),'user keyword provenance')
         demand_id=query.get('demand_source');require(demand_id in sources and sources[demand_id]['kind']=='demand','demand research required')
         demand_task=docs[demand_id]['tasks'][0]
@@ -187,7 +261,13 @@ def validate(path, now=None):
         require(type(query.get('selected'))==bool,'selection must be explicit')
         nonempty(query.get('reason'),'selection/rejection reason')
         if not query['selected']:continue
-        theme_id=check_query_evidence(query,term)
+        if t2_rows is not None:
+            _row = t2_rows.get(term)
+            require(_row is not None, 'study query outside the tier2 member table')
+            theme_id = check_query_evidence(
+                query, term, _row['evidence_role'], _row.get('claim_mapping'))
+        else:
+            theme_id=check_query_evidence(query,term)
         require(theme_id not in themes,'one representative query per distinct theme; merge duplicate themes')
         themes.add(theme_id)
         selected.append(query)
@@ -223,6 +303,40 @@ def validate(path, now=None):
             check_query_evidence(query,term)
             grouped.append(query)
     validated=[q for q in plan.get('queries',[]) if q in selected or q in grouped]
+    validated_roles = None
+    member_table_receipt = None
+    if t2_rows is not None:
+        # Tier-2 member validation replaces grouped eligibility: every
+        # one of the exact 17 members is independently validated under
+        # its table role; the five heads are the only representatives.
+        study_queries = [q.get('query') for q in plan.get('queries', [])]
+        require(set(study_queries) == set(t2_rows)
+                and len(study_queries) == 17,
+                'tier2 study membership is not the exact member table')
+        head_queries = {r['query'] for r in t2_rows.values() if r.get('head')}
+        require({q['query'] for q in selected} == head_queries,
+                'tier2 selected representatives are not the five table heads')
+        validated_roles = {}
+        t2_validated = []
+        for query in plan.get('queries', []):
+            term = query['query']
+            row = t2_rows[term]
+            require(query.get('audience_intent') == row['audience_intent']
+                    and query.get('service_availability') == row['service_availability']
+                    and query.get('evidence_role') == row['evidence_role'],
+                    'tier2 study row labels do not match the member table: ' + term)
+            theme = query.get('theme') or {}
+            require(str(theme.get('id', '')).casefold().startswith(row['theme_id'].casefold()),
+                    'tier2 study theme does not match the member table: ' + term)
+            if not query.get('selected'):
+                check_query_evidence(query, term, row['evidence_role'],
+                                     row.get('claim_mapping'))
+            validated_roles[term] = row['evidence_role']
+            t2_validated.append(query)
+        validated = t2_validated
+        grouped = [q for q in t2_validated if not q.get('selected')]
+        member_table_receipt = {'version': TIER2_TABLE_VERSION,
+                                'digest': t2[1]}
     selection=plan.get('selection',{})
     require(isinstance(selection,dict),'selection must be an object')
     nonempty(selection.get('coverage_summary'),'selection coverage_summary')
@@ -245,7 +359,7 @@ def validate(path, now=None):
     qreview = review_plan(path, now=now)
     from local_heatmap_poc import estimate_scan_cost
     estimate=estimate_scan_cost(settings['grid_size']**2*len(selected),settings['depth'],settings['method'])
-    return plan,{'status':'plan_ready','plan_sha256':digest(path),'selected_queries':[q['query'] for q in selected],
+    receipt={'status':'plan_ready','plan_sha256':digest(path),'selected_queries':[q['query'] for q in selected],
                  'validated_queries':[q['query'] for q in validated],
                  'grouped_queries':[q['query'] for q in grouped],
                  'profile_review':profile,'query_review':qreview,
@@ -254,3 +368,10 @@ def validate(path, now=None):
                  'evidence_mode':mode,'website_limitation':plan.get('website_limitation') if restricted else None,
                  'estimated_grid_cost_usd':estimate,'source_count':len(sources),
                  'qualification':'Evidence lineage validated; agent interpretations are not independently certified.'}
+    if t2_rows is not None:
+        # Tier-2 fields exist only on the Tier-2 path; legacy receipts
+        # keep their exact adopted-pin bytes.
+        receipt['validated_roles'] = validated_roles
+        receipt['member_table'] = member_table_receipt
+        receipt['tier2_lane'] = plan.get('tier2_lane')
+    return plan, receipt
