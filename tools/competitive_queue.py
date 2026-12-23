@@ -27,12 +27,20 @@ def load_submissions(ledger: Path):
 
 
 def process_queue(*, tasks, completed, submissions, output, append_event,
-                  api_request, check_plan, budget, task_cost, workers, normalize):
+                  api_request, check_plan, budget, task_cost, workers, normalize,
+                  get_only=False):
     """Submit once, then make one retrieval pass. Pending tasks resume by GET only."""
     output = Path(output)
+    fresh = [(task, fp) for task, fp in tasks if fp not in completed and fp not in submissions]
+    if get_only and fresh:
+        # Defense in depth behind the collector's locked check: a
+        # GET-only pass never reserves, never POSTs, and refuses
+        # before any purchase-state mutation.
+        raise ValueError(
+            f"GET-only refusal: {len(fresh)} task(s) were never submitted; "
+            "retrieve never creates or reserves tasks")
     (output / "submissions").mkdir(exist_ok=True)
     new_cost = 0.0
-    fresh = [(task, fp) for task, fp in tasks if fp not in completed and fp not in submissions]
     for start in range(0, len(fresh), 100):
         check_plan()
         if (output / "STOP").exists():

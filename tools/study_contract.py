@@ -88,9 +88,19 @@ def pointer(doc, path):
 
 
 def _strict_run_id(value, name):
-    require(isinstance(value, str) and value.isdigit() and len(value) <= 20,
+    # Canonical decimal string only: a JSON number, leading zeros, or
+    # any rendering trick is malformed even if str() would match.
+    require(type(value) is str and value.isdigit() and len(value) <= 20
+            and str(int(value)) == value,
             name + " missing or malformed")
     return value
+
+
+# Approved Tier-1 evidence producer identity (validator-side constants;
+# a caller-written attestation naming anything else cannot grant).
+APPROVED_PRODUCER_REPOSITORY = "LivingFaithFitness/lff-benicia-pilot"
+APPROVED_PRODUCER_WORKFLOW_PATH = ".github/workflows/lff-benicia-pilot.yml"
+APPROVED_EVIDENCE_JOB_NAMES = ("Source evidence ($0.10 ceiling)", "evidence")
 
 
 def _strict_sha(value, name):
@@ -284,17 +294,34 @@ def validate(path, now=None, demand_custody=None, artifact_attestation=None,
         # Both SHA fields are bound separately (their values may
         # legitimately coincide when the workflow file last changed in
         # the dispatch head commit); neither substitutes for the other.
-        require(str(_rrun) == _crun,
+        # Full-record canonical checks: specified types everywhere;
+        # malformed or contradictory fields refuse even with hashes
+        # repaired. The fresh marker is record consistency only.
+        require(_cust.get("freshness") == "fresh",
+                "demand custody freshness marker inconsistent")
+        require(_strict_run_id(_rrun, "demand receipt collection run") == _crun,
                 "demand retrieval receipt run does not match custody record")
-        require(str(_receipt.get("collection_run_attempt")) == _cattempt,
+        require(type(_receipt.get("collection_run_attempt")) is str
+                and _receipt.get("collection_run_attempt") == _cattempt == "1",
                 "demand retrieval receipt attempt does not match custody record")
+        require(type(_receipt.get("task_id")) is str
+                and type(_cust.get("task_id")) is str
+                and bool(_cust.get("task_id")),
+                "demand custody task ID missing or malformed")
+        require(type(_receipt.get("retrieved_at")) is str
+                and type(_cust.get("retrieved_at")) is str,
+                "demand custody retrieval time missing or malformed")
+        require(type(_cust.get("envelope_file")) is str
+                and _cust.get("envelope_file") == Path(_dsource["file"]).name
+                and _receipt.get("envelope_file") == Path(_dsource["file"]).name,
+                "demand custody envelope filename does not match the actual envelope")
         require(_cust.get("receipt_sha256") == digest(_receipt_path),
                 "demand custody record does not bind the exact receipt bytes")
         require(_cust.get("envelope_sha256") == _receipt.get("envelope_sha256"),
                 "demand custody envelope hash does not match the receipt")
-        require(str(_cust.get("task_id")) == str(_receipt.get("task_id")),
+        require(_cust.get("task_id") == _receipt.get("task_id"),
                 "demand custody task ID does not match the receipt")
-        require(str(_cust.get("retrieved_at")) == str(_receipt.get("retrieved_at")),
+        require(_cust.get("retrieved_at") == _receipt.get("retrieved_at"),
                 "demand custody retrieval time does not match the receipt")
         require(_cust.get("lane_id") == table_entry["lane_id"]
                 and _cust.get("plan_sha256") == table_entry["frozen_plan_sha256"],
@@ -322,13 +349,23 @@ def validate(path, now=None, demand_custody=None, artifact_attestation=None,
                     "attestation head does not match custody trigger sha")
             require(_att.get("event") == "workflow_dispatch",
                     "attestation event is not a dispatch")
+            require(_att.get("repository") == APPROVED_PRODUCER_REPOSITORY
+                    and _att.get("workflow_path") == APPROVED_PRODUCER_WORKFLOW_PATH,
+                    "attestation producer is not the approved producer")
+            require(type(_att.get("workflow_id")) is int,
+                    "attestation workflow id missing or malformed")
             _job = _att.get("producer_job")
             require(isinstance(_job, dict) and _job.get("conclusion") == "success"
-                    and bool(str(_job.get("name") or "").strip()),
-                    "attestation lacks a successful actual producer job")
+                    and _job.get("name") in APPROVED_EVIDENCE_JOB_NAMES
+                    and type(_job.get("id")) is int,
+                    "attestation lacks the approved successful producer job")
             _approved = _att.get("approved") if isinstance(_att.get("approved"), dict) else {}
             require(_approved.get("workflow_sha") == _wfsha,
                     "attestation approved workflow sha does not match custody record")
+            require(_approved.get("head_sha") == _trigger,
+                    "attestation approved head does not match custody trigger sha")
+            require(_approved.get("workflow_id") == _att.get("workflow_id"),
+                    "attestation workflow id is not the approved workflow id")
             _artifact = _att.get("artifact") if isinstance(_att.get("artifact"), dict) else {}
             require(type(_artifact.get("id")) == int and _artifact.get("name") == "lff-pilot-evidence",
                     "attestation artifact identity missing or malformed")
@@ -336,8 +373,11 @@ def validate(path, now=None, demand_custody=None, artifact_attestation=None,
             require(_adigest.startswith("sha256:") and len(_adigest) == 71
                     and all(c in "0123456789abcdef" for c in _adigest[7:]),
                     "attestation artifact digest missing or malformed")
-            require(str(_artifact.get("workflow_run_id")) == _crun,
+            require(type(_artifact.get("workflow_run_id")) is int
+                    and _artifact.get("workflow_run_id") == int(_crun),
                     "attestation artifact is not tied to the custody run")
+            require(_artifact.get("workflow_run_head_sha") == _trigger,
+                    "attestation artifact head does not match the custody run head")
             _files = _att.get("files") if isinstance(_att.get("files"), dict) else {}
             require(_files.get("custody_sha256") == digest(_staged_custody_path),
                     "attestation does not bind the exact staged custody bytes")

@@ -132,12 +132,18 @@ def validate_lineage(
     frozen_plan_sha256: str | None = None,
     demand_custody=None,
     artifact_attestation=None,
+    custody_context=None,
+    attestation_sha256=None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Validate researched study plan source lineage via study_contract / tools/study.py.
 
-    The collector always validates in collector mode: on grouping-table
-    lanes the external demand-custody record AND the verified artifact
-    attestation are mandatory, whatever the staged study claims."""
+    The collector always validates in collector mode. On grouping-table
+    lanes, caller-selected dictionaries, paths, modes, or env flags do
+    not by themselves grant: authority must arrive as record FILES
+    outside the restored study tree, under the workflow-attested
+    context, with the attestation bytes bound to the digest the
+    attestor step published. Anything else fails closed and the table
+    path stays held; no credential scheme is invented here."""
     target_sp = study_plan_path or adapted.get("source_study_plan")
     if not target_sp:
         return None, None
@@ -145,6 +151,32 @@ def validate_lineage(
     if not sp_file.is_file():
         raise FileNotFoundError(f"Study plan not found at {sp_file}")
 
+    _peek = json.loads(sp_file.read_text(encoding="utf-8-sig"))
+    _is_table = _peek.get("lane_binding") is not None or any(
+        isinstance(q, dict) and "coverage_disposition" in q
+        for q in _peek.get("queries") or [])
+    if _is_table:
+        if custody_context != "workflow-attested":
+            raise ValueError(
+                "table coverage requires workflow-attested custody context; "
+                "direct or counterfeit collector grants are held")
+        for _name, _value in (("demand custody", demand_custody),
+                              ("artifact attestation", artifact_attestation)):
+            if _value is None or isinstance(_value, dict):
+                raise ValueError(
+                    f"table coverage requires the {_name} as a record file "
+                    "outside the restored tree; caller dictionaries cannot grant")
+            _p = Path(_value).resolve()
+            if _p.is_relative_to(sp_file.parent.resolve()):
+                raise ValueError(
+                    f"{_name} record inside the restored tree cannot grant coverage")
+            if not _p.is_file():
+                raise ValueError(f"{_name} record file missing")
+        _att_bytes = Path(artifact_attestation).resolve().read_bytes()
+        if not attestation_sha256 or hashlib.sha256(_att_bytes).hexdigest() != str(attestation_sha256):
+            raise ValueError(
+                "attestation bytes do not match the attestor-published digest; "
+                "provenance not established, table path held")
     demand_custody = _load_json_arg(demand_custody)
     artifact_attestation = _load_json_arg(artifact_attestation)
     try:
@@ -282,6 +314,9 @@ def collect(
     allow_live: bool = False,
     demand_custody=None,
     artifact_attestation=None,
+    custody_context=None,
+    attestation_sha256=None,
+    get_only: bool = False,
 ) -> dict[str, Any]:
     if not math.isfinite(confirm_cost_usd) or confirm_cost_usd < 0:
         raise ValueError("Budget must be finite and nonnegative")
@@ -298,10 +333,18 @@ def collect(
         demand_custody = os.environ.get("LFF_DEMAND_CUSTODY") or None
     if artifact_attestation is None:
         artifact_attestation = os.environ.get("LFF_ARTIFACT_ATTESTATION") or None
+    if custody_context is None:
+        custody_context = os.environ.get("LFF_CUSTODY_CONTEXT") or None
+    if attestation_sha256 is None:
+        attestation_sha256 = os.environ.get("LFF_ATTESTATION_SHA256") or None
+    if not get_only:
+        get_only = os.environ.get("LFF_GET_ONLY") == "1"
     sp_data, sp_receipt = validate_lineage(
         adapted, study_plan_path, frozen_plan_sha256=digest(plan_file),
         demand_custody=demand_custody,
-        artifact_attestation=artifact_attestation)
+        artifact_attestation=artifact_attestation,
+        custody_context=custody_context,
+        attestation_sha256=attestation_sha256)
 
     out_path = Path(output_dir).resolve()
     ledger_file = out_path / "collection-ledger.jsonl"
@@ -376,6 +419,16 @@ def collect(
             raise ValueError("Ledger changed during preflight; rerun to resume safely")
         if load_submissions(ledger_file) != submissions:
             raise ValueError("Queue ledger changed during preflight; rerun safely")
+        if get_only:
+            # Execution-side GET-only, decided under the exclusive lock
+            # against re-read state, before any reservation, provider
+            # contact, or purchase-state mutation in this call.
+            _fresh = [fp for _, _pairs in lane_tasks for _, fp in _pairs
+                      if fp not in completed_fps and fp not in submissions]
+            if _fresh:
+                raise ValueError(
+                    f"GET-only refusal: {len(_fresh)} task(s) were never submitted; "
+                    "retrieve never creates or reserves tasks")
         response_dir = out_path / "responses"
         request_dir = out_path / "requests"
         response_dir.mkdir(exist_ok=True)
@@ -428,6 +481,7 @@ def collect(
                 append_event=append_event, api_request=api_request, check_plan=check_plan,
                 budget=confirm_cost_usd, task_cost=compute_cost(1, s["depth"], "standard"),
                 workers=effective_workers, normalize=normalize_response,
+                get_only=get_only,
             )
             receipt["pending_tasks"] = total_tasks - len(completed_fps)
             if receipt["pending_tasks"]:
@@ -599,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-live", action="store_true", help="Explicit user opt-in to higher-cost Live execution")
     parser.add_argument("--demand-custody", default=None, help="External demand-custody record JSON (grouping-table lanes)")
     parser.add_argument("--artifact-attestation", default=None, help="Verified artifact attestation JSON (grouping-table lanes)")
+    parser.add_argument("--get-only", action="store_true", help="Retrieve mode: never reserve or submit; refuse unsubmitted tasks")
     args = parser.parse_args(argv)
 
     try:
@@ -608,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             max_workers=args.workers, allow_live=args.allow_live,
             demand_custody=args.demand_custody,
             artifact_attestation=args.artifact_attestation,
+            get_only=args.get_only,
         )
         print(json.dumps(res, indent=2))
         return 0
