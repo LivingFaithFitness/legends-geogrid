@@ -217,6 +217,39 @@ def validate(path, now=None):
     if table_entry is not None:
         for _sid,_source in sources.items():
             if _source.get('kind') in ('maps_probe','demand','gbp','organic_probe'):_check_provider_datetimes(_sid,docs[_sid])
+        # Demand envelopes carry no provider datetime. Their original
+        # time is the collection-time retrieval receipt staged beside
+        # the demand envelope, verified here against the exact study
+        # bytes: task ID, envelope digest, retrieval freshness, and
+        # equality with the demand source stamp. A hash match alone is
+        # insufficient: when a provenance record accompanies the study,
+        # the receipt's collection run must be carried by it.
+        _demand_ids=[_sid for _sid,_src in sources.items() if _src.get('kind')=='demand']
+        require(len(_demand_ids)==1,'grouping-table study needs exactly one demand source')
+        _dsid=_demand_ids[0];_dsource=sources[_dsid]
+        _receipt_path=root/'evidence'/'demand-retrieval-receipt.json'
+        require(_receipt_path.is_file(),'demand retrieval receipt missing')
+        try:_receipt=json.loads(_receipt_path.read_text(encoding='utf-8-sig'))
+        except Exception:require(False,'demand retrieval receipt does not parse')
+        _dtasks=docs[_dsid].get('tasks') or []
+        require(isinstance(_receipt,dict) and _receipt.get('schema')=='demand-retrieval-receipt/v1','demand retrieval receipt schema mismatch')
+        require(_receipt.get('endpoint')=='keywords_data/google_ads/search_volume','demand retrieval receipt endpoint mismatch')
+        require(len(_dtasks)==1 and str(_receipt.get('task_id'))==str(_dtasks[0].get('id')),'demand retrieval receipt task ID mismatch')
+        require(_receipt.get('envelope_sha256')==_dsource.get('sha256') and _receipt.get('envelope_sha256')==digest(root/_dsource['file']),'demand retrieval receipt does not bind the exact demand envelope bytes')
+        require(_receipt.get('envelope_file')==Path(_dsource['file']).name,'demand retrieval receipt envelope file mismatch')
+        try:_retrieved=datetime.fromisoformat(str(_receipt.get('retrieved_at','')).strip().replace('Z','+00:00'))
+        except ValueError:require(False,'demand retrieval receipt retrieved_at is malformed')
+        require(_retrieved.tzinfo is not None,'demand retrieval receipt retrieved_at needs timezone')
+        _rage=(now-_retrieved).total_seconds();require(-300 <= _rage <= 30*86400,'demand retrieval receipt is outside the freshness window')
+        require(datetime.fromisoformat(str(_dsource.get('observed_at','')).replace('Z','+00:00'))==_retrieved,'demand source time does not equal the retrieval receipt time')
+        _rrun=_receipt.get('collection_run_id')
+        require(bool(_rrun),'demand retrieval receipt has no original collection run')
+        _prov_path=root/'provenance.json'
+        if _prov_path.is_file():
+            try:_prov=json.loads(_prov_path.read_text(encoding='utf-8-sig'))
+            except Exception:require(False,'study provenance does not parse')
+            _custody=(str(_prov.get('run_id'))==str(_rrun) and 'demand' in (_prov.get('newly_collected') or [])) or (str(_prov.get('prior_evidence_run_id'))==str(_rrun) and 'demand' in (_prov.get('restored') or []))
+            require(_custody,'demand retrieval receipt is not carried by the study provenance')
     def check_query_evidence(query,term):
         require(query.get('role') in ('category','service','product','user_requested'),'nonbrand query role required')
         refs=query.get('offering_evidence',[]);require(refs,'offering evidence required')
