@@ -204,6 +204,8 @@ def validate(path, now=None):
                 if isinstance(entry,dict) and 'datetime' in entry:values.append(entry.get('datetime'))
         return values
     def _check_provider_datetimes(sid,doc):
+        if sources[sid].get('kind') in ('maps_probe','gbp'):
+            require(bool(_provider_datetimes(doc)),'original provider observation time missing: '+sid)
         for value in _provider_datetimes(doc):
             require(isinstance(value,str) and bool(value.strip()),'provider datetime is malformed: '+sid)
             try:stamp=datetime.fromisoformat(value.strip().replace('Z','+00:00'))
