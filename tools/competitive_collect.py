@@ -119,12 +119,25 @@ def adapt_plan(raw_plan: dict[str, Any], phase_filter: int | None = None) -> dic
     }
 
 
+def _load_json_arg(value):
+    """Accept a parsed dict or a filesystem path to a JSON record."""
+    if value is None or isinstance(value, dict):
+        return value
+    return json.loads(Path(value).read_text(encoding="utf-8-sig"))
+
+
 def validate_lineage(
     adapted: dict[str, Any],
     study_plan_path: str | Path | None = None,
     frozen_plan_sha256: str | None = None,
+    demand_custody=None,
+    artifact_attestation=None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Validate researched study plan source lineage via study_contract / tools/study.py."""
+    """Validate researched study plan source lineage via study_contract / tools/study.py.
+
+    The collector always validates in collector mode: on grouping-table
+    lanes the external demand-custody record AND the verified artifact
+    attestation are mandatory, whatever the staged study claims."""
     target_sp = study_plan_path or adapted.get("source_study_plan")
     if not target_sp:
         return None, None
@@ -132,7 +145,20 @@ def validate_lineage(
     if not sp_file.is_file():
         raise FileNotFoundError(f"Study plan not found at {sp_file}")
 
-    sp_data, receipt = validate_study_plan(sp_file)
+    demand_custody = _load_json_arg(demand_custody)
+    artifact_attestation = _load_json_arg(artifact_attestation)
+    try:
+        sp_data, receipt = validate_study_plan(
+            sp_file, demand_custody=demand_custody,
+            artifact_attestation=artifact_attestation,
+            validation_mode="collector")
+    except TypeError:
+        # A validator without custody parameters cannot grant table
+        # coverage; legacy studies keep their exact prior path.
+        import inspect
+        if "demand_custody" in inspect.signature(validate_study_plan).parameters:
+            raise
+        sp_data, receipt = validate_study_plan(sp_file)
     adapted["source_study_plan"] = str(sp_file)
     b_plan, b_sp = adapted["business"], sp_data.get("business") or {}
     if runner.normalize(b_plan["name"]) != runner.normalize(b_sp.get("name")):
@@ -254,6 +280,8 @@ def collect(
     study_plan_path: str | Path | None = None,
     max_workers: int = DEFAULT_WORKERS,
     allow_live: bool = False,
+    demand_custody=None,
+    artifact_attestation=None,
 ) -> dict[str, Any]:
     if not math.isfinite(confirm_cost_usd) or confirm_cost_usd < 0:
         raise ValueError("Budget must be finite and nonnegative")
@@ -266,7 +294,14 @@ def collect(
     if execute and s["method"] == "live" and not allow_live:
         raise ValueError("Live requires explicit user choice and --allow-live; use Standard queue by default")
     endpoint = POST_ENDPOINT if s["method"] == "standard" else ENDPOINT
-    sp_data, sp_receipt = validate_lineage(adapted, study_plan_path, frozen_plan_sha256=digest(plan_file))
+    if demand_custody is None:
+        demand_custody = os.environ.get("LFF_DEMAND_CUSTODY") or None
+    if artifact_attestation is None:
+        artifact_attestation = os.environ.get("LFF_ARTIFACT_ATTESTATION") or None
+    sp_data, sp_receipt = validate_lineage(
+        adapted, study_plan_path, frozen_plan_sha256=digest(plan_file),
+        demand_custody=demand_custody,
+        artifact_attestation=artifact_attestation)
 
     out_path = Path(output_dir).resolve()
     ledger_file = out_path / "collection-ledger.jsonl"
@@ -562,6 +597,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--study-plan", default=None, help="Optional path to source study-plan.json")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Worker concurrency limit (default 6)")
     parser.add_argument("--allow-live", action="store_true", help="Explicit user opt-in to higher-cost Live execution")
+    parser.add_argument("--demand-custody", default=None, help="External demand-custody record JSON (grouping-table lanes)")
+    parser.add_argument("--artifact-attestation", default=None, help="Verified artifact attestation JSON (grouping-table lanes)")
     args = parser.parse_args(argv)
 
     try:
@@ -569,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
             plan_path=args.plan, output_dir=args.output_dir, execute=args.execute,
             confirm_cost_usd=args.confirm_cost_usd, phase=args.phase, study_plan_path=args.study_plan,
             max_workers=args.workers, allow_live=args.allow_live,
+            demand_custody=args.demand_custody,
+            artifact_attestation=args.artifact_attestation,
         )
         print(json.dumps(res, indent=2))
         return 0

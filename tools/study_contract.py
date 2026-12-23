@@ -87,7 +87,21 @@ def pointer(doc, path):
     return doc
 
 
-def validate(path, now=None):
+def _strict_run_id(value, name):
+    require(isinstance(value, str) and value.isdigit() and len(value) <= 20,
+            name + " missing or malformed")
+    return value
+
+
+def _strict_sha(value, name):
+    require(isinstance(value, str) and len(value) == 40
+            and all(c in "0123456789abcdef" for c in value),
+            name + " missing or malformed")
+    return value
+
+
+def validate(path, now=None, demand_custody=None, artifact_attestation=None,
+             validation_mode=None):
     path=Path(path).resolve(); root=path.parent
     plan=json.loads(path.read_text(encoding="utf-8-sig"))
     require(plan.get("schema")==SCHEMA,"unsupported study schema")
@@ -244,12 +258,95 @@ def validate(path, now=None):
         require(datetime.fromisoformat(str(_dsource.get('observed_at','')).replace('Z','+00:00'))==_retrieved,'demand source time does not equal the retrieval receipt time')
         _rrun=_receipt.get('collection_run_id')
         require(bool(_rrun),'demand retrieval receipt has no original collection run')
-        _prov_path=root/'provenance.json'
-        if _prov_path.is_file():
-            try:_prov=json.loads(_prov_path.read_text(encoding='utf-8-sig'))
-            except Exception:require(False,'study provenance does not parse')
-            _custody=(str(_prov.get('run_id'))==str(_rrun) and 'demand' in (_prov.get('newly_collected') or [])) or (str(_prov.get('prior_evidence_run_id'))==str(_rrun) and 'demand' in (_prov.get('restored') or []))
-            require(_custody,'demand retrieval receipt is not carried by the study provenance')
+        # Mandatory demand custody (grouping-table lanes): the external
+        # recorder record is required in every validation mode; collector
+        # mode (the default) additionally requires the verified artifact
+        # attestation. Only the fresh builder may pass validation_mode
+        # "builder" and rely on the recorder alone. A staged claim never
+        # selects builder privileges, and a caller-supplied path conveys
+        # no authority: callers pass parsed records obtained from trusted
+        # workflow context. Receipt, custody, and platform identity must
+        # agree on run AND attempt even when every file hash agrees.
+        _mode = validation_mode or "collector"
+        require(_mode in ("builder", "collector"), "unknown validation mode")
+        require(isinstance(demand_custody, dict),
+                "demand custody record required")
+        _cust = demand_custody
+        require(_cust.get("schema") == "demand-custody/v1",
+                "demand custody record schema mismatch")
+        _crun = _strict_run_id(_cust.get("collection_run_id"),
+                               "demand custody collection run")
+        _cattempt = _cust.get("collection_run_attempt")
+        require(_cattempt == "1",
+                "demand custody collection attempt must be the first attempt")
+        _trigger = _strict_sha(_cust.get("trigger_sha"), "demand custody trigger sha")
+        _wfsha = _strict_sha(_cust.get("workflow_sha"), "demand custody workflow sha")
+        # Both SHA fields are bound separately (their values may
+        # legitimately coincide when the workflow file last changed in
+        # the dispatch head commit); neither substitutes for the other.
+        require(str(_rrun) == _crun,
+                "demand retrieval receipt run does not match custody record")
+        require(str(_receipt.get("collection_run_attempt")) == _cattempt,
+                "demand retrieval receipt attempt does not match custody record")
+        require(_cust.get("receipt_sha256") == digest(_receipt_path),
+                "demand custody record does not bind the exact receipt bytes")
+        require(_cust.get("envelope_sha256") == _receipt.get("envelope_sha256"),
+                "demand custody envelope hash does not match the receipt")
+        require(str(_cust.get("task_id")) == str(_receipt.get("task_id")),
+                "demand custody task ID does not match the receipt")
+        require(str(_cust.get("retrieved_at")) == str(_receipt.get("retrieved_at")),
+                "demand custody retrieval time does not match the receipt")
+        require(_cust.get("lane_id") == table_entry["lane_id"]
+                and _cust.get("plan_sha256") == table_entry["frozen_plan_sha256"],
+                "demand custody lane/plan does not match the grouping-table entry")
+        _staged_custody_path = root / "evidence" / "demand-custody.json"
+        require(_staged_custody_path.is_file(),
+                "staged demand custody record missing beside the receipt")
+        try:
+            _staged_custody = json.loads(_staged_custody_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            require(False, "staged demand custody record does not parse")
+        require(_staged_custody == _cust,
+                "staged demand custody record differs from the external record")
+        if _mode == "collector":
+            require(isinstance(artifact_attestation, dict),
+                    "verified artifact attestation required")
+            _att = artifact_attestation
+            require(_att.get("schema") == "artifact-attestation/v1",
+                    "artifact attestation schema mismatch")
+            require(_strict_run_id(_att.get("run_id"), "attestation run") == _crun,
+                    "attestation run does not match custody record")
+            require(_att.get("run_attempt") == "1",
+                    "attestation attempt must be the first attempt")
+            require(_att.get("head_sha") == _trigger,
+                    "attestation head does not match custody trigger sha")
+            require(_att.get("event") == "workflow_dispatch",
+                    "attestation event is not a dispatch")
+            _job = _att.get("producer_job")
+            require(isinstance(_job, dict) and _job.get("conclusion") == "success"
+                    and bool(str(_job.get("name") or "").strip()),
+                    "attestation lacks a successful actual producer job")
+            _approved = _att.get("approved") if isinstance(_att.get("approved"), dict) else {}
+            require(_approved.get("workflow_sha") == _wfsha,
+                    "attestation approved workflow sha does not match custody record")
+            _artifact = _att.get("artifact") if isinstance(_att.get("artifact"), dict) else {}
+            require(type(_artifact.get("id")) == int and _artifact.get("name") == "lff-pilot-evidence",
+                    "attestation artifact identity missing or malformed")
+            _adigest = str(_artifact.get("digest") or "")
+            require(_adigest.startswith("sha256:") and len(_adigest) == 71
+                    and all(c in "0123456789abcdef" for c in _adigest[7:]),
+                    "attestation artifact digest missing or malformed")
+            require(str(_artifact.get("workflow_run_id")) == _crun,
+                    "attestation artifact is not tied to the custody run")
+            _files = _att.get("files") if isinstance(_att.get("files"), dict) else {}
+            require(_files.get("custody_sha256") == digest(_staged_custody_path),
+                    "attestation does not bind the exact staged custody bytes")
+            require(_files.get("receipt_sha256") == digest(_receipt_path),
+                    "attestation does not bind the exact receipt bytes")
+            require(_files.get("envelope_sha256") == digest(root / _dsource["file"]),
+                    "attestation does not bind the exact demand envelope bytes")
+            require(_files.get("study_sha256") == digest(path),
+                    "attestation does not bind the exact study bytes")
     def check_query_evidence(query,term):
         require(query.get('role') in ('category','service','product','user_requested'),'nonbrand query role required')
         refs=query.get('offering_evidence',[]);require(refs,'offering evidence required')
