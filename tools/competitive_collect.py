@@ -25,7 +25,8 @@ if str(TOOLS_DIR) not in sys.path:
 
 import local_heatmap_poc as runner
 from study_contract import digest, validate as validate_study_plan
-from competitive_queue import POST_ENDPOINT, load_submissions, process_queue
+from competitive_queue import (POST_ENDPOINT, load_submissions, process_queue,
+                               validate_submission_identity)
 from visibility_policy import validate_visibility_policy
 
 ENDPOINT = "/serp/google/maps/live/advanced"
@@ -126,6 +127,143 @@ def _load_json_arg(value):
     return json.loads(Path(value).read_text(encoding="utf-8-sig"))
 
 
+class VerifiedCustody:
+    """In-process custody delivery from the approved attestor.
+
+    Carries the EXACT attestation and external custody bytes the
+    attestor produced in this job, plus the consumer binding (this
+    run, attempt, job, stage role, lane, frozen plan, checkout pin).
+    The collector parses these bytes once and never reopens a caller
+    path for them. There is deliberately no CLI or environment route
+    that constructs this object: a direct invocation with convincing
+    files, a matching digest, an allowed producer name, and a caller
+    context cannot grant table coverage, because no independently
+    verifiable file/env delivery facility from the approved
+    attestor to this consumer exists. Only same-process delivery by
+    the attestor's own verified result is supported."""
+
+    def __init__(self, *, attestation_bytes: bytes, custody_bytes: bytes,
+                 consumer_run_id: str, consumer_run_attempt: str,
+                 consumer_job: str, stage_role: str, lane_id: str,
+                 plan_sha256: str, code_ref: str):
+        self.attestation_bytes = bytes(attestation_bytes)
+        self.custody_bytes = bytes(custody_bytes)
+        self.consumer_run_id = consumer_run_id
+        self.consumer_run_attempt = consumer_run_attempt
+        self.consumer_job = consumer_job
+        self.stage_role = stage_role
+        self.lane_id = lane_id
+        self.plan_sha256 = plan_sha256
+        self.code_ref = code_ref
+
+    @property
+    def attestation_sha256(self) -> str:
+        return hashlib.sha256(self.attestation_bytes).hexdigest()
+
+
+class VerifiedScanState:
+    """Independent verified reference for a selected scan archive:
+    the attestor's manifest over the retained verified source tree
+    (kept outside the working tree) plus the separately defined
+    legitimate additions for this run."""
+
+    def __init__(self, *, manifest: dict, source_dir):
+        self.manifest = manifest
+        self.source_dir = Path(source_dir)
+
+
+def _tree_inventory(root: Path) -> dict[str, str]:
+    root = Path(root)
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+def _tree_sha256(files: dict[str, str]) -> str:
+    canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def verify_scan_state(output_dir, state: "VerifiedScanState", *,
+                      study_plan_path=None, frozen_plan_sha256=None,
+                      expected_attestation_sha256=None, under_lock=False):
+    """Bind the working scan tree to the selected verified scan.
+
+    The manifest must describe the retained verified source exactly
+    (selected run/attempt, artifact ID and digest, archive digest,
+    evidence association), the source tree must still hash to it,
+    and every verified file must be present byte-identical in the
+    working tree. Files beyond the verified inventory are refused
+    unless they are the manifest's defined additions for this run
+    (hash-bound) or the collector lock itself. Nothing is repaired
+    or re-copied here: a mismatch refuses, it never heals."""
+    manifest = state.manifest if isinstance(state.manifest, dict) else {}
+    if manifest.get("schema") != "verified-scan-state/v1":
+        raise ValueError("verified scan state manifest schema mismatch")
+    run_id = manifest.get("scan_run_id")
+    if not (type(run_id) is str and run_id.isdigit() and str(int(run_id)) == run_id):
+        raise ValueError("verified scan state run id missing or malformed")
+    if manifest.get("scan_run_attempt") != "1":
+        raise ValueError("verified scan state is not the selected first attempt")
+    if type(manifest.get("artifact_id")) is not int or manifest.get("artifact_id") <= 0:
+        raise ValueError("verified scan state artifact id missing or malformed")
+    adigest = str(manifest.get("artifact_digest") or "")
+    if not (adigest.startswith("sha256:") and len(adigest) == 71):
+        raise ValueError("verified scan state artifact digest missing or malformed")
+    for field in ("archive_sha256", "evidence_attestation_sha256", "tree_sha256"):
+        value = manifest.get(field)
+        if not (type(value) is str and len(value) == 64
+                and all(c in "0123456789abcdef" for c in value)):
+            raise ValueError(f"verified scan state {field} missing or malformed")
+    if expected_attestation_sha256 is not None \
+            and manifest.get("evidence_attestation_sha256") != expected_attestation_sha256:
+        raise ValueError("verified scan state is not bound to the verified evidence")
+    files = manifest.get("files")
+    additions = manifest.get("additions") or {}
+    if not isinstance(files, dict) or not files or not isinstance(additions, dict):
+        raise ValueError("verified scan state inventory missing or malformed")
+    for rel, sha in {**files, **additions}.items():
+        if not (type(rel) is str and rel and not rel.startswith("/")
+                and ".." not in Path(rel).parts and type(sha) is str and len(sha) == 64):
+            raise ValueError("verified scan state inventory entry malformed")
+    if _tree_sha256(files) != manifest["tree_sha256"]:
+        raise ValueError("verified scan state tree digest does not match its inventory")
+    source = state.source_dir.resolve()
+    output = Path(output_dir).resolve()
+    if not source.is_dir():
+        raise ValueError("verified scan source tree missing outside the working tree")
+    if source == output or source.is_relative_to(output) or output.is_relative_to(source):
+        raise ValueError("verified scan source must stay outside the working tree")
+    if _tree_inventory(source) != files:
+        raise ValueError("retained verified scan source no longer matches its manifest")
+    if study_plan_path is not None:
+        if files.get("study-plan.json") != digest(Path(study_plan_path)):
+            raise ValueError("working study plan is not the verified scan study")
+    if frozen_plan_sha256 is not None and "competitive-plan.json" in files:
+        if files["competitive-plan.json"] != frozen_plan_sha256:
+            raise ValueError("verified scan frozen plan does not match this plan")
+    working = _tree_inventory(output) if output.is_dir() else {}
+    for rel, sha in files.items():
+        if working.get(rel) != sha:
+            raise ValueError(
+                f"working scan state differs from the verified selected scan: {rel}")
+    allowed_extra = {".collector-lock"} if under_lock else set()
+    for rel, sha in working.items():
+        if rel in files or rel in allowed_extra:
+            continue
+        if additions.get(rel) != sha:
+            raise ValueError(
+                f"working scan state carries an undefined addition: {rel}")
+    for rel, sha in additions.items():
+        if rel in files:
+            raise ValueError("verified scan addition shadows a verified file")
+        if working.get(rel) != sha:
+            raise ValueError(f"defined scan-state addition missing or changed: {rel}")
+    return manifest
+
+
 def validate_lineage(
     adapted: dict[str, Any],
     study_plan_path: str | Path | None = None,
@@ -134,16 +272,22 @@ def validate_lineage(
     artifact_attestation=None,
     custody_context=None,
     attestation_sha256=None,
+    verified_custody: "VerifiedCustody | None" = None,
+    expected_role: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Validate researched study plan source lineage via study_contract / tools/study.py.
 
     The collector always validates in collector mode. On grouping-table
-    lanes, caller-selected dictionaries, paths, modes, or env flags do
-    not by themselves grant: authority must arrive as record FILES
-    outside the restored study tree, under the workflow-attested
-    context, with the attestation bytes bound to the digest the
-    attestor step published. Anything else fails closed and the table
-    path stays held; no credential scheme is invented here."""
+    lanes, caller-selected dictionaries, paths, env flags, a matching
+    digest, an allowed producer name, or a caller context NEVER grant:
+    the only supported delivery is the attestor's exact verified
+    bytes handed over in this process as a VerifiedCustody, bound to
+    this consumer run/attempt/job, stage role, lane, frozen plan, and
+    checkout pin, and parsed exactly once here. No independently
+    verifiable file/env delivery facility from the approved attestor
+    to this consumer exists, so every other route -- direct CLI use
+    included -- is refused and the table path stays held. No
+    credential scheme is invented here."""
     target_sp = study_plan_path or adapted.get("source_study_plan")
     if not target_sp:
         return None, None
@@ -156,29 +300,50 @@ def validate_lineage(
         isinstance(q, dict) and "coverage_disposition" in q
         for q in _peek.get("queries") or [])
     if _is_table:
-        if custody_context != "workflow-attested":
+        if not isinstance(verified_custody, VerifiedCustody):
             raise ValueError(
-                "table coverage requires workflow-attested custody context; "
-                "direct or counterfeit collector grants are held")
-        for _name, _value in (("demand custody", demand_custody),
-                              ("artifact attestation", artifact_attestation)):
-            if _value is None or isinstance(_value, dict):
-                raise ValueError(
-                    f"table coverage requires the {_name} as a record file "
-                    "outside the restored tree; caller dictionaries cannot grant")
-            _p = Path(_value).resolve()
-            if _p.is_relative_to(sp_file.parent.resolve()):
-                raise ValueError(
-                    f"{_name} record inside the restored tree cannot grant coverage")
-            if not _p.is_file():
-                raise ValueError(f"{_name} record file missing")
-        _att_bytes = Path(artifact_attestation).resolve().read_bytes()
-        if not attestation_sha256 or hashlib.sha256(_att_bytes).hexdigest() != str(attestation_sha256):
-            raise ValueError(
-                "attestation bytes do not match the attestor-published digest; "
-                "provenance not established, table path held")
-    demand_custody = _load_json_arg(demand_custody)
-    artifact_attestation = _load_json_arg(artifact_attestation)
+                "table coverage requires in-process verified custody delivery "
+                "from the approved attestor; caller files, digests, contexts, "
+                "and direct invocation cannot grant (no independently "
+                "verifiable delivery facility); route held")
+        _vc = verified_custody
+        if _vc.stage_role not in ("scan", "retrieve") \
+                or (expected_role is not None and _vc.stage_role != expected_role):
+            raise ValueError("verified custody stage role does not match this consumer")
+        if _vc.consumer_run_attempt != "1":
+            raise ValueError("verified custody consumer attempt is not the first attempt")
+        _rt_run = os.environ.get("GITHUB_RUN_ID")
+        _rt_attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+        if _rt_run and str(_vc.consumer_run_id) != str(_rt_run):
+            raise ValueError("verified custody was minted for a different consumer run")
+        if _rt_attempt and str(_vc.consumer_run_attempt) != str(_rt_attempt):
+            raise ValueError("verified custody was minted for a different consumer attempt")
+        _lane = (_peek.get("lane_binding") or {}).get("lane_id")
+        if _vc.lane_id != _lane:
+            raise ValueError("verified custody lane does not match the study lane")
+        if frozen_plan_sha256 is not None and _vc.plan_sha256 != frozen_plan_sha256:
+            raise ValueError("verified custody plan does not match the frozen plan")
+        try:
+            artifact_attestation = json.loads(_vc.attestation_bytes.decode("utf-8-sig"))
+            demand_custody = json.loads(_vc.custody_bytes.decode("utf-8-sig"))
+        except (ValueError, UnicodeDecodeError):
+            raise ValueError("verified custody bytes do not parse") from None
+        if not isinstance(artifact_attestation, dict) or not isinstance(demand_custody, dict):
+            raise ValueError("verified custody bytes do not parse")
+        _files = artifact_attestation.get("files") if isinstance(
+            artifact_attestation.get("files"), dict) else {}
+        if _files.get("custody_sha256") != hashlib.sha256(_vc.custody_bytes).hexdigest():
+            raise ValueError("verified custody bytes are not the attested custody bytes")
+        _approved = artifact_attestation.get("approved") if isinstance(
+            artifact_attestation.get("approved"), dict) else {}
+        if _approved.get("code_ref") != _vc.code_ref:
+            raise ValueError("verified custody checkout pin does not match the attestation")
+        if artifact_attestation.get("lane_id") != _vc.lane_id \
+                or artifact_attestation.get("plan_sha256") != _vc.plan_sha256:
+            raise ValueError("verified custody selections do not match the attestation")
+    else:
+        demand_custody = _load_json_arg(demand_custody)
+        artifact_attestation = _load_json_arg(artifact_attestation)
     try:
         sp_data, receipt = validate_study_plan(
             sp_file, demand_custody=demand_custody,
@@ -317,6 +482,8 @@ def collect(
     custody_context=None,
     attestation_sha256=None,
     get_only: bool = False,
+    verified_custody: "VerifiedCustody | None" = None,
+    verified_scan_state: "VerifiedScanState | None" = None,
 ) -> dict[str, Any]:
     if not math.isfinite(confirm_cost_usd) or confirm_cost_usd < 0:
         raise ValueError("Budget must be finite and nonnegative")
@@ -344,7 +511,12 @@ def collect(
         demand_custody=demand_custody,
         artifact_attestation=artifact_attestation,
         custody_context=custody_context,
-        attestation_sha256=attestation_sha256)
+        attestation_sha256=attestation_sha256,
+        verified_custody=verified_custody,
+        expected_role="retrieve" if get_only else "scan")
+    _is_table = bool(sp_data) and (sp_data.get("lane_binding") is not None or any(
+        isinstance(q, dict) and "coverage_disposition" in q
+        for q in sp_data.get("queries") or []))
 
     out_path = Path(output_dir).resolve()
     ledger_file = out_path / "collection-ledger.jsonl"
@@ -373,6 +545,52 @@ def collect(
                 new_tasks += 1
             tasks_in_lane.append((t, fp))
         lane_tasks.append((q, tasks_in_lane))
+
+    def _check_restored_queue_identity():
+        # Reconstruct every expected request from its saved request
+        # file and fingerprint, then match it to exactly one row of
+        # its saved batch envelope (queue-side validator). Runs
+        # before the estimate is reported and again under the lock.
+        if s["method"] != "standard" or not submissions or not ledger_file.is_file():
+            return
+        flat = [pair for _, pairs in lane_tasks for pair in pairs]
+        by_fp = {fp: t for t, fp in flat}
+        for fp in submissions:
+            req_path = out_path / "requests" / f"{fp}.json"
+            if not req_path.is_file():
+                raise ValueError("Saved queue request missing; inspect state, do not resubmit")
+            try:
+                saved = json.loads(req_path.read_text(encoding="utf-8-sig"))
+            except ValueError:
+                raise ValueError("Saved queue request does not parse") from None
+            saved_tasks = saved.get("tasks") if isinstance(saved, dict) else None
+            if saved.get("endpoint") != POST_ENDPOINT \
+                    or not isinstance(saved_tasks, list) or len(saved_tasks) != 1 \
+                    or fingerprint_task(saved_tasks[0], POST_ENDPOINT) != fp \
+                    or saved_tasks[0] != by_fp.get(fp):
+                raise ValueError(
+                    "Saved queue request does not reconstruct its fingerprint")
+        validate_submission_identity(tasks=flat, submissions=submissions, output=out_path)
+
+    def _check_scan_state(*, under_lock):
+        # The selected scan stays bound from estimate through last
+        # use: table state restored from an archive is used only
+        # against the attestor's retained verified source + manifest.
+        if verified_scan_state is not None:
+            verify_scan_state(
+                out_path, verified_scan_state,
+                study_plan_path=adapted.get("source_study_plan"),
+                frozen_plan_sha256=current_plan_hash,
+                expected_attestation_sha256=(
+                    verified_custody.attestation_sha256 if verified_custody else None),
+                under_lock=under_lock)
+        elif _is_table and ledger_file.is_file():
+            raise ValueError(
+                "restored table scan state has no verified scan-state "
+                "reference; resume/retrieve held before any use")
+
+    _check_restored_queue_identity()
+    _check_scan_state(under_lock=False)
 
     est_cost = compute_cost(new_tasks, s["depth"], s["method"])
     receipt: dict[str, Any] = {
@@ -419,6 +637,10 @@ def collect(
             raise ValueError("Ledger changed during preflight; rerun to resume safely")
         if load_submissions(ledger_file) != submissions:
             raise ValueError("Queue ledger changed during preflight; rerun safely")
+        # Final admission check at last use, under the lock, before
+        # any reservation, task GET, or POST in this call.
+        _check_restored_queue_identity()
+        _check_scan_state(under_lock=True)
         if get_only:
             # Execution-side GET-only, decided under the exclusive lock
             # against re-read state, before any reservation, provider
@@ -457,6 +679,17 @@ def collect(
             if len(resp_tasks) != 1:
                 raise ValueError(f"Provider returned unexpected task envelope for tag {request['tag']}")
             t_res = dict(resp_tasks[0])
+            _rdata = t_res.get("data")
+            if isinstance(_rdata, dict):
+                for _field in ("keyword", "tag"):
+                    if _rdata.get(_field) is not None and _rdata.get(_field) != request.get(_field):
+                        raise ValueError(
+                            "Provider response belongs to a different request "
+                            "than the one submitted")
+            if t_res.get("tag") is not None and t_res.get("tag") != request["tag"]:
+                raise ValueError(
+                    "Provider response belongs to a different request "
+                    "than the one submitted")
             t_res.setdefault("data", request)
             t_res["tag"] = request["tag"]
             t_res["_actual_cost"] = float(resp.get("cost") or t_res.get("cost") or 0.0)

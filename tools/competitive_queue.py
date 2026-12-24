@@ -8,22 +8,163 @@ from pathlib import Path
 from study_contract import digest
 
 POST_ENDPOINT = "/serp/google/maps/task_post"
+_TASK_ID_RE = r"[A-Za-z0-9-]+"
+
+
+def _row_key(data):
+    data = data if isinstance(data, dict) else {}
+    return data.get("keyword"), data.get("tag")
+
+
+def _envelope_rows(envelope):
+    """Validate one saved/returned queue acknowledgement envelope.
+
+    Returns {keyword/tag key: row}. Every row must be an accepted
+    queue task with a syntactically valid provider ID, provider IDs
+    and keyword/tag keys must each be distinct within the envelope,
+    and row costs must be finite, nonnegative, and (when the
+    envelope carries a total) sum to it. An envelope that pairs two
+    requests with one provider task -- or one request key with two
+    rows -- is ambiguous and refuses here, before any credit."""
+    if not isinstance(envelope, dict) or envelope.get("status_code") != 20000:
+        raise ValueError("Queue acknowledgement envelope is not a successful batch receipt")
+    rows = envelope.get("tasks")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Queue acknowledgement envelope carries no task rows")
+    by_key, seen_ids = {}, {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status_code") != 20100:
+            raise ValueError("Queue acknowledgement row is not an accepted task")
+        task_id = row.get("id")
+        if not re.fullmatch(_TASK_ID_RE, str(task_id or "")):
+            raise ValueError("Queue acknowledgement row has an invalid provider task ID")
+        if task_id in seen_ids:
+            raise ValueError(
+                "Ambiguous provider task identity: one provider task ID "
+                "acknowledges more than one request in a batch")
+        seen_ids[task_id] = row
+        key = _row_key(row.get("data"))
+        if key in by_key:
+            raise ValueError(
+                "Ambiguous provider task identity: duplicate request "
+                "keyword/tag in one batch acknowledgement")
+        by_key[key] = row
+        cost = float(row.get("cost") or 0)
+        if not math.isfinite(cost) or cost < 0:
+            raise ValueError("Invalid provider queue cost")
+    if "cost" in envelope and envelope.get("cost") is not None:
+        if abs(sum(float(r.get("cost") or 0) for r in rows)
+               - float(envelope.get("cost") or 0)) > 1e-8:
+            raise ValueError("Queue cost mismatch; inspect saved receipt")
+    return by_key
+
+
+def _validate_event_sequence(events):
+    """Per-request ledger order: one reserve, then at most one queued
+    and at most one response, tags agreeing throughout. Conflicting
+    or repeated assignments refuse instead of silently replacing an
+    earlier row."""
+    seen = {}
+    for event in events:
+        fp = event.get("request_sha256")
+        kind = event.get("event")
+        if not fp or kind not in ("reserve", "queued", "response"):
+            raise ValueError("Saved queue ledger event malformed")
+        state = seen.setdefault(fp, {"kinds": [], "tag": event.get("tag")})
+        if event.get("tag") != state["tag"]:
+            raise ValueError("Conflicting queue ledger events for one request")
+        if kind in state["kinds"]:
+            raise ValueError("Repeated queue ledger assignment for one request")
+        if kind == "queued" and "reserve" not in state["kinds"]:
+            raise ValueError("Queue ledger queued event without its reservation")
+        if kind == "response" and "reserve" not in state["kinds"]:
+            raise ValueError("Queue ledger response event without its reservation")
+        state["kinds"].append(kind)
 
 
 def load_submissions(ledger: Path):
     submissions = {}
     if ledger.exists():
-        for line in ledger.read_text(encoding="utf-8").splitlines():
-            event = json.loads(line)
+        events = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+        _validate_event_sequence(events)
+        claimed_ids = {}
+        for event in events:
             if event["event"] != "queued":
                 continue
             raw = ledger.parent / "submissions" / f"{event['request_sha256']}.json"
             if not raw.is_file() or digest(raw) != event["envelope_sha256"]:
                 raise ValueError("Saved queue submission missing or changed; do not resubmit")
-            if not re.fullmatch(r"[A-Za-z0-9-]+", str(event["task_id"])):
+            if not re.fullmatch(_TASK_ID_RE, str(event["task_id"])):
                 raise ValueError("Invalid saved provider task ID")
+            if event["task_id"] in claimed_ids:
+                raise ValueError(
+                    "Ambiguous provider task identity: one provider task ID "
+                    "is assigned to more than one saved request")
+            claimed_ids[event["task_id"]] = event["request_sha256"]
+            try:
+                envelope = json.loads(raw.read_text(encoding="utf-8"))
+            except ValueError:
+                raise ValueError("Saved queue submission envelope does not parse") from None
+            by_key = _envelope_rows(envelope)
+            rows = [r for r in by_key.values() if r.get("id") == event["task_id"]]
+            if len(rows) != 1:
+                raise ValueError(
+                    "Saved queue ledger task ID is not acknowledged by its "
+                    "saved batch receipt")
+            row = rows[0]
+            if _row_key(row.get("data"))[1] != event.get("tag"):
+                raise ValueError(
+                    "Saved queue ledger task ID belongs to a different "
+                    "request in its batch receipt (swapped identity)")
+            if abs(float(row.get("cost") or 0) - float(event.get("actual_usd") or 0)) > 1e-9:
+                raise ValueError("Saved queue ledger cost does not match its batch receipt row")
             submissions[event["request_sha256"]] = event
     return submissions
+
+
+def validate_submission_identity(*, tasks, submissions, output):
+    """Reconstruct each expected request and match it to exactly one
+    row of its (possibly shared) saved batch envelope: keyword/tag
+    pairing, provider ID, tag, and cost must all agree with the
+    ledger event, and provider IDs must be injective across every
+    saved submission. Runs before any reservation, POST, or GET
+    against restored state; bad state makes zero provider calls."""
+    expected = {}
+    for task, fp in tasks:
+        if fp in expected:
+            raise ValueError("Duplicate request fingerprint in queue task set")
+        expected[fp] = task
+    claimed_ids = {}
+    for fp, event in submissions.items():
+        task = expected.get(fp)
+        if task is None:
+            raise ValueError("Saved queue submission has no matching expected request")
+        task_id = event.get("task_id")
+        if task_id in claimed_ids:
+            raise ValueError(
+                "Ambiguous provider task identity: one provider task ID "
+                "is assigned to more than one saved request")
+        claimed_ids[task_id] = fp
+        if event.get("tag") != task.get("tag"):
+            raise ValueError("Saved queue submission tag does not match its request")
+        raw = Path(output) / "submissions" / f"{fp}.json"
+        if not raw.is_file():
+            raise ValueError("Saved queue submission missing; do not resubmit")
+        try:
+            envelope = json.loads(raw.read_text(encoding="utf-8"))
+        except ValueError:
+            raise ValueError("Saved queue submission envelope does not parse") from None
+        by_key = _envelope_rows(envelope)
+        row = by_key.get(_row_key(task))
+        if row is None:
+            raise ValueError(
+                "Saved batch receipt does not acknowledge the expected request")
+        if row.get("id") != task_id:
+            raise ValueError(
+                "Saved queue ledger task ID does not match the batch "
+                "receipt row for its request (swapped identity)")
+        if abs(float(row.get("cost") or 0) - float(event.get("actual_usd") or 0)) > 1e-9:
+            raise ValueError("Saved queue ledger cost does not match its batch receipt row")
 
 
 def process_queue(*, tasks, completed, submissions, output, append_event,
@@ -31,6 +172,11 @@ def process_queue(*, tasks, completed, submissions, output, append_event,
                   get_only=False):
     """Submit once, then make one retrieval pass. Pending tasks resume by GET only."""
     output = Path(output)
+    if submissions:
+        # Restored state is validated against the reconstructed
+        # requests before any directory is created, any reservation
+        # is written, or any provider call is made.
+        validate_submission_identity(tasks=tasks, submissions=submissions, output=output)
     fresh = [(task, fp) for task, fp in tasks if fp not in completed and fp not in submissions]
     if get_only and fresh:
         # Defense in depth behind the collector's locked check: a
@@ -61,26 +207,37 @@ def process_queue(*, tasks, completed, submissions, output, append_event,
         for _, fp in batch:
             with (output / "submissions" / f"{fp}.json").open("x", encoding="utf-8") as f:
                 json.dump(envelope, f, allow_nan=False)
+        # Validate EVERY row before any queued event is appended:
+        # one unambiguous request-to-task mapping for the whole
+        # batch, injective against saved state too. The POST may
+        # already be billed, so on refusal the reservations and the
+        # raw saved receipts above stay exactly as they are, no
+        # queued credit is recorded, and recovery is reconciliation
+        # by a human -- never an automatic retry or release.
+        try:
+            by_key = _envelope_rows(envelope)
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}; possibly billed submission preserved for reconciliation") from None
         results = envelope.get("tasks") or []
-        def key(task):
-            return task.get("keyword"), task.get("tag")
-        by_tag = {key(r.get("data", {})): r for r in results}
-        if (envelope.get("status_code") != 20000 or len(results) != len(batch)
-                or len(by_tag) != len(batch) or set(by_tag) != {key(t) for t, _ in batch}):
-            raise ValueError("Queue acknowledgement mismatch; inspect saved submission before recovery")
-        costs = [float(r.get("cost") or 0) for r in results]
-        if any(not math.isfinite(c) or c < 0 for c in costs):
-            raise ValueError("Invalid provider queue cost")
-        if abs(sum(costs) - float(envelope.get("cost") or 0)) > 1e-8:
-            raise ValueError("Queue cost mismatch; inspect saved receipt")
+        if len(results) != len(batch) or set(by_key) != {_row_key(t) for t, _ in batch}:
+            raise ValueError(
+                "Queue acknowledgement mismatch; possibly billed submission "
+                "preserved for reconciliation")
+        prior_ids = {event.get("task_id") for event in submissions.values()}
+        queued_events = []
         for task, fp in batch:
-            result = by_tag[key(task)]
-            if result.get("status_code") != 20100 or not re.fullmatch(r"[A-Za-z0-9-]+", str(result.get("id") or "")):
-                raise ValueError("Queue submission rejected; saved responses require review")
-            event = {"event": "queued", "request_sha256": fp, "tag": task["tag"],
+            result = by_key[_row_key(task)]
+            if result["id"] in prior_ids:
+                raise ValueError(
+                    "Ambiguous provider task identity: batch reuses a "
+                    "provider task ID already assigned to a saved request; "
+                    "possibly billed submission preserved for reconciliation")
+            queued_events.append({"event": "queued", "request_sha256": fp, "tag": task["tag"],
                      "task_id": result["id"], "actual_usd": float(result.get("cost") or 0),
                      "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                     "envelope_sha256": digest(output / "submissions" / f"{fp}.json")}
+                     "envelope_sha256": digest(output / "submissions" / f"{fp}.json")})
+        for (task, fp), event in zip(batch, queued_events):
             append_event(event)
             submissions[fp] = event
             new_cost += event["actual_usd"]
@@ -104,6 +261,17 @@ def process_queue(*, tasks, completed, submissions, output, append_event,
                 returned = envelope.get("tasks") or []
                 if len(returned) != 1 or returned[0].get("id") != submissions[fp]["task_id"]:
                     raise ValueError("Queue retrieval identity mismatch")
+                _rdata = returned[0].get("data")
+                if isinstance(_rdata, dict):
+                    for _field in ("keyword", "tag"):
+                        if _rdata.get(_field) is not None and _rdata.get(_field) != task.get(_field):
+                            raise ValueError(
+                                "Queue retrieval returned a different request "
+                                "than the saved submission")
+                if returned[0].get("tag") is not None and returned[0].get("tag") != task.get("tag"):
+                    raise ValueError(
+                        "Queue retrieval returned a different request "
+                        "than the saved submission")
                 response = normalize(envelope, task)
                 if response.get("status_code") in (20100, 20101, 20102, 40601, 40602):
                     continue
