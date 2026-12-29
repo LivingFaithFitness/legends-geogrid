@@ -179,6 +179,59 @@ def validate_submission_identity(*, tasks, submissions, output):
 _PENDING_STATUS_CODES = (20100, 20101, 20102, 40601, 40602)
 
 
+def _require_returned_identity(returned_task, request):
+    """D1 returned-request identity, established BEFORE any
+    normalization can fill fields. Standard completions only:
+    the returned task must carry an object echo whose keyword
+    and location_coordinate are present and exact, and every
+    echoed request field (tag, device, OS) present must agree.
+    Absent, non-object, or conflicting identity refuses -- a
+    legitimate class that never echoes the key is held, never
+    credited by copying the request into the response."""
+    data = returned_task.get("data") if isinstance(returned_task, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError(
+            "Standard completion returned no request identity "
+            "(absent or non-object task data); credit held")
+    if request.get("keyword") is not None and data.get("keyword") != request.get("keyword"):
+        raise ValueError(
+            "Standard completion returned request keyword does not "
+            "match the exact saved request; credit refused")
+    if request.get("location_coordinate") is not None \
+            and data.get("location_coordinate") is not None:
+        # Coordinates compare as exact decimal lat/lng (a trailing
+        # zoom/format difference is not a different point; any
+        # different point is a conflicting returned identity). The
+        # maps provider class that never echoes the coordinate is
+        # associated independently instead: exact saved-request
+        # fingerprint + unique acknowledgement ID + exact keyword
+        # (all enforced around this check). A PRESENT coordinate
+        # can never conflict.
+        def _point(value):
+            parts = str(value).split(",")
+            if len(parts) < 2:
+                return None
+            try:
+                from decimal import Decimal
+                return (Decimal(parts[0].strip()), Decimal(parts[1].strip()))
+            except Exception:
+                return None
+        if _point(data.get("location_coordinate")) is None \
+                or _point(data.get("location_coordinate")) != _point(request.get("location_coordinate")):
+            raise ValueError(
+                "Standard completion returned request location_coordinate does not "
+                "match the exact saved request; credit refused")
+    for field in ("tag", "device", "os"):
+        if data.get(field) is not None and request.get(field) is not None \
+                and data.get(field) != request.get(field):
+            raise ValueError(
+                f"Standard completion returned request {field} conflicts "
+                "with the exact saved request; credit refused")
+    if returned_task.get("tag") is not None \
+            and returned_task.get("tag") != request.get("tag"):
+        raise ValueError("Standard completion returned tag conflicts; credit refused")
+
+
 def validate_completed_identity(*, tasks, submissions, ledger, output, normalize):
     """D1: every saved Standard completion must prove, per request
     fingerprint, the full reserve -> queued -> response order and
@@ -245,6 +298,7 @@ def validate_completed_identity(*, tasks, submissions, ledger, output, normalize
             raise ValueError(
                 "Saved completed response returned ID does not match its "
                 "queued acknowledgement (completed identity swapped)")
+        _require_returned_identity(returned[0], task)
         rederived = normalize(envelope, task)
         if rederived.get("status_code") in _PENDING_STATUS_CODES:
             raise ValueError("Saved completed response is still pending; not a completion")
@@ -351,17 +405,13 @@ def process_queue(*, tasks, completed, submissions, output, append_event,
                 returned = envelope.get("tasks") or []
                 if len(returned) != 1 or returned[0].get("id") != submissions[fp]["task_id"]:
                     raise ValueError("Queue retrieval identity mismatch")
-                _rdata = returned[0].get("data")
-                if isinstance(_rdata, dict):
-                    for _field in ("keyword", "tag"):
-                        if _rdata.get(_field) is not None and _rdata.get(_field) != task.get(_field):
-                            raise ValueError(
-                                "Queue retrieval returned a different request "
-                                "than the saved submission")
-                if returned[0].get("tag") is not None and returned[0].get("tag") != task.get("tag"):
-                    raise ValueError(
-                        "Queue retrieval returned a different request "
-                        "than the saved submission")
+                # Pending stays pending: no credit, no identity
+                # demand on a sparse in-progress envelope.
+                if returned[0].get("status_code") in _PENDING_STATUS_CODES:
+                    continue
+                # Receipt-time identity, before normalization fills
+                # anything and before the envelope/response is saved.
+                _require_returned_identity(returned[0], task)
                 response = normalize(envelope, task)
                 if response.get("status_code") in (20100, 20101, 20102, 40601, 40602):
                     continue

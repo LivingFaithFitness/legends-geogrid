@@ -315,14 +315,13 @@ def validate_lineage(
             raise ValueError("verified custody consumer attempt is not the first attempt")
         # C1: job identity is mandatory at this consumer. The bundle
         # must carry a real nonempty run and the exact job allowed
-        # for its stage role; blank or cross-job bundles refuse
-        # here, never inherit a role. When the Actions runtime
-        # identity is present in this process it must match the
-        # bundle exactly (run, first attempt, job); a partial
-        # runtime identity refuses. Absent runtime identity occurs
-        # only in offline component proofs, where the bundle fields
-        # above remain mandatory -- the supported production minter
-        # (attested wrapper) requires the full runtime identity.
+        # for its stage role, and this process must carry the
+        # COMPLETE matching runtime identity (run, first attempt,
+        # job). Missing, partial, or mismatched runtime refuses --
+        # there is no absent-runtime grant. Offline proofs supply
+        # explicit synthetic runtime; a constructor, environment,
+        # or fake client still cannot authenticate a job, because
+        # only the approved reviewed route may mint the bundle.
         _allowed_job = {"scan": "scan", "retrieve": "retrieve"}[_vc.stage_role]
         if type(_vc.consumer_run_id) is not str or not _vc.consumer_run_id.isdigit():
             raise ValueError("verified custody consumer run missing or malformed")
@@ -333,15 +332,16 @@ def validate_lineage(
         _rt_run = os.environ.get("GITHUB_RUN_ID")
         _rt_attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
         _rt_job = os.environ.get("GITHUB_JOB")
-        if _rt_run or _rt_attempt or _rt_job:
-            if not (_rt_run and _rt_attempt and _rt_job):
-                raise ValueError("partial runtime identity; consumer job cannot be authenticated")
-            if str(_vc.consumer_run_id) != str(_rt_run):
-                raise ValueError("verified custody was minted for a different consumer run")
-            if str(_vc.consumer_run_attempt) != str(_rt_attempt) or _rt_attempt != "1":
-                raise ValueError("verified custody was minted for a different consumer attempt")
-            if str(_vc.consumer_job) != str(_rt_job):
-                raise ValueError("verified custody was minted for a different consumer job")
+        if not (_rt_run and _rt_attempt and _rt_job):
+            raise ValueError(
+                "complete runtime identity required at this consumer; "
+                "absent or partial runtime cannot grant coverage")
+        if str(_vc.consumer_run_id) != str(_rt_run):
+            raise ValueError("verified custody was minted for a different consumer run")
+        if str(_vc.consumer_run_attempt) != str(_rt_attempt) or _rt_attempt != "1":
+            raise ValueError("verified custody was minted for a different consumer attempt")
+        if str(_vc.consumer_job) != str(_rt_job):
+            raise ValueError("verified custody was minted for a different consumer job")
         _lane = (_peek.get("lane_binding") or {}).get("lane_id")
         if _vc.lane_id != _lane:
             raise ValueError("verified custody lane does not match the study lane")

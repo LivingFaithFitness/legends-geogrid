@@ -392,6 +392,42 @@ class QueueIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completed"):
             self._validate_completed()
 
+    def _complete_with_data(self, data):
+        subs = load_submissions(self.ledger)
+        task, fp = self.tasks[0]
+        envelope = {"status_code": 20000, "cost": 0, "tasks": [
+            {"id": subs[fp]["task_id"], "status_code": 20000,
+             "data": data, "result": []}]}
+        raw = self.out / "responses" / f"{fp}.json"
+        raw.write_text(json.dumps(envelope))
+        response = self._norm(envelope, task)
+        response["_actual_cost"] = subs[fp]["actual_usd"]
+        self.append_event({"event": "response", "request_sha256": fp,
+                           "tag": task["tag"], "actual_usd": 0,
+                           "submission_cost_usd": subs[fp]["actual_usd"],
+                           "envelope_sha256": digest(raw), "response": response})
+
+    def test_completed_absent_task_data_refused(self):
+        self.run_queue()
+        task = self.tasks[0][0]
+        self._complete_with_data(None)
+        with self.assertRaisesRegex(ValueError, "no request identity"):
+            self._validate_completed()
+
+    def test_completed_nonobject_task_data_refused(self):
+        self.run_queue()
+        self._complete_with_data("not-an-object")
+        with self.assertRaisesRegex(ValueError, "no request identity"):
+            self._validate_completed()
+
+    def test_completed_conflicting_coordinate_refused(self):
+        self.run_queue()
+        task = dict(self.tasks[0][0])
+        bad = {**task, "location_coordinate": "39.0000000,-122.0000000,14z"}
+        self._complete_with_data(bad)
+        with self.assertRaisesRegex(ValueError, "location_coordinate"):
+            self._validate_completed()
+
     def test_get_returning_other_request_refused_before_credit(self):
         self.run_queue()
         subs = load_submissions(self.ledger)
@@ -400,7 +436,7 @@ class QueueIdentityTests(unittest.TestCase):
             return {"status_code": 20000, "cost": 0, "tasks": [
                 {"id": task_id, "status_code": 20000,
                  "data": {"keyword": "unrelated", "tag": "csp_999"}, "result": []}]}
-        with self.assertRaisesRegex(ValueError, "different request"):
+        with self.assertRaisesRegex(ValueError, "does not match the exact saved request"):
             process_queue(tasks=self.tasks, completed={}, submissions=dict(subs), output=self.out,
                           append_event=self.append_event, api_request=lying_get,
                           check_plan=lambda: None, budget=1.0, task_cost=.0006, workers=1,
