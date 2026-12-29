@@ -26,6 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
 import local_heatmap_poc as runner
 from study_contract import digest, validate as validate_study_plan
 from competitive_queue import (POST_ENDPOINT, load_submissions, process_queue,
+                               validate_completed_identity,
                                validate_submission_identity)
 from visibility_policy import validate_visibility_policy
 
@@ -312,12 +313,35 @@ def validate_lineage(
             raise ValueError("verified custody stage role does not match this consumer")
         if _vc.consumer_run_attempt != "1":
             raise ValueError("verified custody consumer attempt is not the first attempt")
+        # C1: job identity is mandatory at this consumer. The bundle
+        # must carry a real nonempty run and the exact job allowed
+        # for its stage role; blank or cross-job bundles refuse
+        # here, never inherit a role. When the Actions runtime
+        # identity is present in this process it must match the
+        # bundle exactly (run, first attempt, job); a partial
+        # runtime identity refuses. Absent runtime identity occurs
+        # only in offline component proofs, where the bundle fields
+        # above remain mandatory -- the supported production minter
+        # (attested wrapper) requires the full runtime identity.
+        _allowed_job = {"scan": "scan", "retrieve": "retrieve"}[_vc.stage_role]
+        if type(_vc.consumer_run_id) is not str or not _vc.consumer_run_id.isdigit():
+            raise ValueError("verified custody consumer run missing or malformed")
+        if type(_vc.consumer_job) is not str or _vc.consumer_job != _allowed_job:
+            raise ValueError(
+                "verified custody consumer job does not match the allowed "
+                "job for its stage role; cross-job replay refused")
         _rt_run = os.environ.get("GITHUB_RUN_ID")
         _rt_attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
-        if _rt_run and str(_vc.consumer_run_id) != str(_rt_run):
-            raise ValueError("verified custody was minted for a different consumer run")
-        if _rt_attempt and str(_vc.consumer_run_attempt) != str(_rt_attempt):
-            raise ValueError("verified custody was minted for a different consumer attempt")
+        _rt_job = os.environ.get("GITHUB_JOB")
+        if _rt_run or _rt_attempt or _rt_job:
+            if not (_rt_run and _rt_attempt and _rt_job):
+                raise ValueError("partial runtime identity; consumer job cannot be authenticated")
+            if str(_vc.consumer_run_id) != str(_rt_run):
+                raise ValueError("verified custody was minted for a different consumer run")
+            if str(_vc.consumer_run_attempt) != str(_rt_attempt) or _rt_attempt != "1":
+                raise ValueError("verified custody was minted for a different consumer attempt")
+            if str(_vc.consumer_job) != str(_rt_job):
+                raise ValueError("verified custody was minted for a different consumer job")
         _lane = (_peek.get("lane_binding") or {}).get("lane_id")
         if _vc.lane_id != _lane:
             raise ValueError("verified custody lane does not match the study lane")
@@ -467,6 +491,32 @@ def compute_cost(task_count: int, depth: int, method: str = "standard") -> float
     return round(task_count * {"standard": .0006, "live": LIVE_TASK_RATE_USD}[method] * max(1, math.ceil(depth / 100)), 4)
 
 
+def normalize_response(resp: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
+    """Production response normalization, shared by live/queue
+    collection and by D1 rederivation of saved completions."""
+    resp_tasks = resp.get("tasks") or []
+    if len(resp_tasks) != 1:
+        raise ValueError(f"Provider returned unexpected task envelope for tag {request['tag']}")
+    t_res = dict(resp_tasks[0])
+    _rdata = t_res.get("data")
+    if isinstance(_rdata, dict):
+        for _field in ("keyword", "tag"):
+            if _rdata.get(_field) is not None and _rdata.get(_field) != request.get(_field):
+                raise ValueError(
+                    "Provider response belongs to a different request "
+                    "than the one submitted")
+    if t_res.get("tag") is not None and t_res.get("tag") != request["tag"]:
+        raise ValueError(
+            "Provider response belongs to a different request "
+            "than the one submitted")
+    t_res.setdefault("data", request)
+    t_res["tag"] = request["tag"]
+    t_res["_actual_cost"] = float(resp.get("cost") or t_res.get("cost") or 0.0)
+    if not math.isfinite(t_res["_actual_cost"]) or t_res["_actual_cost"] < 0:
+        raise ValueError("Invalid provider cost")
+    return t_res
+
+
 def collect(
     *,
     plan_path: str | Path,
@@ -482,6 +532,7 @@ def collect(
     custody_context=None,
     attestation_sha256=None,
     get_only: bool = False,
+    no_purchase: bool = False,
     verified_custody: "VerifiedCustody | None" = None,
     verified_scan_state: "VerifiedScanState | None" = None,
 ) -> dict[str, Any]:
@@ -549,11 +600,25 @@ def collect(
     def _check_restored_queue_identity():
         # Reconstruct every expected request from its saved request
         # file and fingerprint, then match it to exactly one row of
-        # its saved batch envelope (queue-side validator). Runs
-        # before the estimate is reported and again under the lock.
-        if s["method"] != "standard" or not submissions or not ledger_file.is_file():
+        # its saved batch envelope (queue-side validator); D1 then
+        # proves every saved completion's order and identity and
+        # rederives its credited response. Runs before the
+        # estimate is reported and again under the lock. Live
+        # reserve -> response state never enters this Standard
+        # check. An empty submissions map never skips completions.
+        if s["method"] != "standard" or not ledger_file.is_file():
             return
         flat = [pair for _, pairs in lane_tasks for pair in pairs]
+        if completed_fps:
+            validated_completed = validate_completed_identity(
+                tasks=flat, submissions=submissions, ledger=ledger_file,
+                output=out_path, normalize=normalize_response)
+            if validated_completed != set(completed_fps):
+                raise ValueError(
+                    "saved completed responses do not all validate; "
+                    "completed identity unproven, do not credit")
+        if not submissions:
+            return
         by_fp = {fp: t for t, fp in flat}
         for fp in submissions:
             req_path = out_path / "requests" / f"{fp}.json"
@@ -604,6 +669,18 @@ def collect(
         "pending_tasks": len(set(submissions) - set(completed_fps)),
     }
 
+    # B2: role is not permission. Scope derives from the admitted
+    # route: any scan consuming a selected prior scan (verified
+    # scan state present, not GET-only retrieve) is a resume and
+    # cannot purchase, whatever flags the caller passed. A fresh
+    # scan (no verified prior state) keeps its purchase scope.
+    if verified_scan_state is not None and not get_only:
+        no_purchase = True
+    if no_purchase and new_tasks:
+        raise ValueError(
+            f"resume cannot purchase: {new_tasks} task(s) were never "
+            "submitted; a resume creates no reservation and no POST "
+            "(paid continuation needs separate authority)")
     if new_tasks:
         validate_visibility_policy(s, raw_plan.get("collection_policy"), raw_plan.get("diagnostic"))
     if not execute:
@@ -641,16 +718,23 @@ def collect(
         # any reservation, task GET, or POST in this call.
         _check_restored_queue_identity()
         _check_scan_state(under_lock=True)
-        if get_only:
-            # Execution-side GET-only, decided under the exclusive lock
-            # against re-read state, before any reservation, provider
-            # contact, or purchase-state mutation in this call.
+        if get_only or no_purchase:
+            # Execution-side no-purchase, decided under the exclusive
+            # lock against re-read state, before any reservation,
+            # provider contact, or purchase-state mutation in this
+            # call. GET-only retrieve and resume share the refusal;
+            # the job/role above stays exactly as admitted.
             _fresh = [fp for _, _pairs in lane_tasks for _, fp in _pairs
                       if fp not in completed_fps and fp not in submissions]
             if _fresh:
+                if get_only:
+                    raise ValueError(
+                        f"GET-only refusal: {len(_fresh)} task(s) were never submitted; "
+                        "retrieve never creates or reserves tasks")
                 raise ValueError(
-                    f"GET-only refusal: {len(_fresh)} task(s) were never submitted; "
-                    "retrieve never creates or reserves tasks")
+                    f"resume cannot purchase: {len(_fresh)} task(s) were never "
+                    "submitted; a resume creates no reservation and no POST "
+                    "(paid continuation needs separate authority)")
         response_dir = out_path / "responses"
         request_dir = out_path / "requests"
         response_dir.mkdir(exist_ok=True)
@@ -674,28 +758,8 @@ def collect(
                 raise
             return t_fp, resp, t_item
 
-        def normalize_response(resp: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
-            resp_tasks = resp.get("tasks") or []
-            if len(resp_tasks) != 1:
-                raise ValueError(f"Provider returned unexpected task envelope for tag {request['tag']}")
-            t_res = dict(resp_tasks[0])
-            _rdata = t_res.get("data")
-            if isinstance(_rdata, dict):
-                for _field in ("keyword", "tag"):
-                    if _rdata.get(_field) is not None and _rdata.get(_field) != request.get(_field):
-                        raise ValueError(
-                            "Provider response belongs to a different request "
-                            "than the one submitted")
-            if t_res.get("tag") is not None and t_res.get("tag") != request["tag"]:
-                raise ValueError(
-                    "Provider response belongs to a different request "
-                    "than the one submitted")
-            t_res.setdefault("data", request)
-            t_res["tag"] = request["tag"]
-            t_res["_actual_cost"] = float(resp.get("cost") or t_res.get("cost") or 0.0)
-            if not math.isfinite(t_res["_actual_cost"]) or t_res["_actual_cost"] < 0:
-                raise ValueError("Invalid provider cost")
-            return t_res
+        # normalize_response is the module-level production
+        # normalization (shared with D1 rederivation above).
 
         def successful(response: dict[str, Any]) -> bool:
             return response.get("status_code") in (20000, runner.NO_SEARCH_RESULTS_STATUS)
@@ -714,7 +778,7 @@ def collect(
                 append_event=append_event, api_request=api_request, check_plan=check_plan,
                 budget=confirm_cost_usd, task_cost=compute_cost(1, s["depth"], "standard"),
                 workers=effective_workers, normalize=normalize_response,
-                get_only=get_only,
+                get_only=get_only or no_purchase,
             )
             receipt["pending_tasks"] = total_tasks - len(completed_fps)
             if receipt["pending_tasks"]:

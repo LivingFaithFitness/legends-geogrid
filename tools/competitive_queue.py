@@ -11,6 +11,18 @@ POST_ENDPOINT = "/serp/google/maps/task_post"
 _TASK_ID_RE = r"[A-Za-z0-9-]+"
 
 
+def _require_provider_id(task_id, what="provider task ID"):
+    """Exact provider-ID identity: a nonempty JSON string matching
+    the provider grammar, checked BEFORE any conversion. A JSON
+    number 7 and the string "7" address one GET path but compare
+    as two typed keys, so every non-string ID refuses here --
+    at acknowledgement, on reload, and before the GET path is
+    built. Identity thereafter is the string itself, everywhere."""
+    if type(task_id) is not str or not re.fullmatch(_TASK_ID_RE, task_id):
+        raise ValueError(f"invalid provider task ID ({what}): must be a nonempty string")
+    return task_id
+
+
 def _row_key(data):
     data = data if isinstance(data, dict) else {}
     return data.get("keyword"), data.get("tag")
@@ -35,9 +47,7 @@ def _envelope_rows(envelope):
     for row in rows:
         if not isinstance(row, dict) or row.get("status_code") != 20100:
             raise ValueError("Queue acknowledgement row is not an accepted task")
-        task_id = row.get("id")
-        if not re.fullmatch(_TASK_ID_RE, str(task_id or "")):
-            raise ValueError("Queue acknowledgement row has an invalid provider task ID")
+        task_id = _require_provider_id(row.get("id"), "in queue acknowledgement row")
         if task_id in seen_ids:
             raise ValueError(
                 "Ambiguous provider task identity: one provider task ID "
@@ -94,8 +104,7 @@ def load_submissions(ledger: Path):
             raw = ledger.parent / "submissions" / f"{event['request_sha256']}.json"
             if not raw.is_file() or digest(raw) != event["envelope_sha256"]:
                 raise ValueError("Saved queue submission missing or changed; do not resubmit")
-            if not re.fullmatch(_TASK_ID_RE, str(event["task_id"])):
-                raise ValueError("Invalid saved provider task ID")
+            _require_provider_id(event.get("task_id"), "saved in queue ledger")
             if event["task_id"] in claimed_ids:
                 raise ValueError(
                     "Ambiguous provider task identity: one provider task ID "
@@ -139,7 +148,7 @@ def validate_submission_identity(*, tasks, submissions, output):
         task = expected.get(fp)
         if task is None:
             raise ValueError("Saved queue submission has no matching expected request")
-        task_id = event.get("task_id")
+        task_id = _require_provider_id(event.get("task_id"), "saved in queue ledger")
         if task_id in claimed_ids:
             raise ValueError(
                 "Ambiguous provider task identity: one provider task ID "
@@ -165,6 +174,87 @@ def validate_submission_identity(*, tasks, submissions, output):
                 "receipt row for its request (swapped identity)")
         if abs(float(row.get("cost") or 0) - float(event.get("actual_usd") or 0)) > 1e-9:
             raise ValueError("Saved queue ledger cost does not match its batch receipt row")
+
+
+_PENDING_STATUS_CODES = (20100, 20101, 20102, 40601, 40602)
+
+
+def validate_completed_identity(*, tasks, submissions, ledger, output, normalize):
+    """D1: every saved Standard completion must prove, per request
+    fingerprint, the full reserve -> queued -> response order and
+    exact identity at each hop -- expected request, saved queued
+    acknowledgement (unique provider ID), raw returned envelope
+    (returned ID + request identity), and a credited ledger
+    response equal to the response rederived from that raw
+    envelope under production normalization with queue cost
+    semantics (submission billed once). A matching raw digest
+    alone never credits a ledger response. Queued-only pending
+    work is untouched. Runs before estimate/credit and again
+    under the collector lock; an empty submissions map never
+    skips a completed fingerprint. Standard scope only: live
+    reserve -> response state is the collector's separate path
+    and is never fed here."""
+    ledger = Path(ledger)
+    if not ledger.is_file():
+        return set()
+    events = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+    _validate_event_sequence(events)
+    expected = {}
+    for task, fp in tasks:
+        if fp in expected:
+            raise ValueError("Duplicate request fingerprint in queue task set")
+        expected[fp] = task
+    by_fp = {}
+    for idx, event in enumerate(events):
+        by_fp.setdefault(event.get("request_sha256"), []).append((idx, event))
+    completed = set()
+    for fp, entries in by_fp.items():
+        kinds = [e["event"] for _, e in entries]
+        if "response" not in kinds:
+            continue
+        if kinds != ["reserve", "queued", "response"]:
+            raise ValueError(
+                "Saved Standard completed request lacks reserve -> queued -> "
+                "response order; completed identity unproven, do not credit")
+        task = expected.get(fp)
+        if task is None:
+            raise ValueError("Saved completed response has no matching expected request")
+        submission = submissions.get(fp)
+        if submission is None:
+            raise ValueError(
+                "Saved completed response has no queued acknowledgement; "
+                "completed identity unproven, do not credit")
+        task_id = _require_provider_id(submission.get("task_id"), "saved in queue ledger")
+        entry = entries[-1][1]
+        if entry.get("tag") != task.get("tag"):
+            raise ValueError("Saved completed response tag does not match its request")
+        raw = Path(output) / "responses" / f"{fp}.json"
+        if not raw.is_file() or digest(raw) != entry.get("envelope_sha256"):
+            raise ValueError("Saved completed response envelope missing or changed")
+        if abs(float(entry.get("submission_cost_usd") or 0)
+               - float(submission.get("actual_usd") or 0)) > 1e-9:
+            raise ValueError("Saved completed response cost does not match its queued submission")
+        try:
+            envelope = json.loads(raw.read_text(encoding="utf-8"))
+        except ValueError:
+            raise ValueError("Saved completed response envelope does not parse") from None
+        returned = envelope.get("tasks") if isinstance(envelope, dict) else None
+        if not isinstance(returned, list) or len(returned) != 1:
+            raise ValueError("Saved completed response envelope is not one returned task")
+        if _require_provider_id(returned[0].get("id"), "returned by provider") != task_id:
+            raise ValueError(
+                "Saved completed response returned ID does not match its "
+                "queued acknowledgement (completed identity swapped)")
+        rederived = normalize(envelope, task)
+        if rederived.get("status_code") in _PENDING_STATUS_CODES:
+            raise ValueError("Saved completed response is still pending; not a completion")
+        rederived["_actual_cost"] = submission["actual_usd"]
+        if entry.get("response") != rederived:
+            raise ValueError(
+                "Credited ledger response does not rederive from its saved "
+                "raw envelope (completed identity unproven)")
+        completed.add(fp)
+    return completed
 
 
 def process_queue(*, tasks, completed, submissions, output, append_event,
@@ -247,7 +337,7 @@ def process_queue(*, tasks, completed, submissions, output, append_event,
     pending = [(task, fp) for task, fp in tasks if fp not in completed]
     def retrieve(pair):
         task, fp = pair
-        task_id = submissions[fp]["task_id"]
+        task_id = _require_provider_id(submissions[fp].get("task_id"), "for retrieval")
         envelope = api_request(f"/serp/google/maps/task_get/advanced/{task_id}", None,
                                timeout=90, confirm=False, consumer="legends-geogrid",
                                estimated_cost_usd=0, max_cost_usd=0)

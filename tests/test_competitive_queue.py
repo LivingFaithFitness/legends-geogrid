@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from competitive_collect import adapt_plan, collect, fingerprint_task, load_ledger
-from competitive_queue import POST_ENDPOINT, load_submissions, process_queue, validate_submission_identity
+from competitive_queue import (POST_ENDPOINT, load_submissions, process_queue,
+                               validate_completed_identity, validate_submission_identity)
 from study_contract import digest
 from test_competitive_collect import make_sample_plan, make_mock_serp_response
 
@@ -248,6 +249,148 @@ class QueueIdentityTests(unittest.TestCase):
         self.append_event(extra)
         with self.assertRaisesRegex(ValueError, "Repeated queue ledger assignment"):
             load_submissions(self.ledger)
+
+    def test_mixed_type_ack_ids_refused_before_any_credit_or_get(self):
+        # D2: JSON number 7 and string "7" are one GET path but two
+        # typed dict keys; a non-string provider ID must refuse the
+        # whole batch before queued credit. The possibly billed POST
+        # preserves reservations/receipts; zero GETs may follow.
+        self.ack_ids = [7, "7"]
+        with self.assertRaisesRegex(ValueError, "invalid provider task ID"):
+            self.run_queue()
+        self.assertEqual([e["event"] for e in self.events()], ["reserve", "reserve"])
+        self.assertEqual(self.calls, [POST_ENDPOINT])
+        self.assertEqual(self.get_ids(), [])
+
+    def test_numeric_string_ids_control_preserved(self):
+        # D2 neighbor: genuine string IDs that look numeric stay valid
+        # and address distinct GET paths.
+        self.ack_ids = ["7", "8"]
+        self.assertAlmostEqual(self.run_queue(), .0012)
+        self.calls.clear()
+        subs = load_submissions(self.ledger)
+        self.assertEqual(self.run_queue(submissions=subs, get_only=True), 0)
+        self.assertEqual(self.get_ids(), ["7", "8"])
+
+    def test_numeric_ledger_and_envelope_ids_refused_on_reload(self):
+        # D2 restore: rewriting both the ledger event and its saved
+        # envelope row to JSON number 7 (mutually consistent) still
+        # refuses on reload -- type identity precedes any matching.
+        self.ack_ids = ["7", "b2"]
+        self.run_queue()
+        ev = self.events()
+        for e in ev:
+            if e["event"] == "queued" and e["task_id"] == "7":
+                e["task_id"] = 7
+        self.ledger.write_text("".join(json.dumps(e) + "\n" for e in ev))
+        for sub in (self.out / "submissions").glob("*.json"):
+            doc = json.loads(sub.read_text())
+            for row in doc["tasks"]:
+                if row["id"] == "7":
+                    row["id"] = 7
+            sub.write_text(json.dumps(doc))
+            # Keep the ledger envelope binding honest so ONLY the
+            # type defect can refuse.
+            ev2 = self.events()
+            for e in ev2:
+                if e["event"] == "queued" and e["request_sha256"] == sub.stem:
+                    from study_contract import digest as _digest
+                    e["envelope_sha256"] = _digest(sub)
+            self.ledger.write_text("".join(json.dumps(e) + "\n" for e in ev2))
+        calls_before = list(self.calls)
+        with self.assertRaisesRegex(ValueError, "provider task ID"):
+            load_submissions(self.ledger)
+        self.assertEqual(self.calls, calls_before)
+
+    # ---- D1: completed-response identity and event ordering ----
+    def _norm(self, env, task):
+        row = dict(env["tasks"][0])
+        row.setdefault("data", task)
+        row["tag"] = task["tag"]
+        row["_actual_cost"] = float(env.get("cost") or row.get("cost") or 0)
+        return row
+
+    def _complete(self, idx, env_idx=None, response_idx=None):
+        """Append a saved Standard completion for tasks[idx] built
+        from tasks[env_idx]'s envelope / tasks[response_idx]'s
+        credited response (defaults: its own). Returns the fp."""
+        subs = load_submissions(self.ledger)
+        task, fp = self.tasks[idx]
+        etask, _ = self.tasks[idx if env_idx is None else env_idx]
+        rtask, rfp = self.tasks[idx if response_idx is None else response_idx]
+        eid = {e["tag"]: e["task_id"] for e in subs.values()}[etask["tag"]]
+        envelope = {"status_code": 20000, "cost": 0, "tasks": [
+            {"id": eid, "status_code": 20000, "data": etask, "result": []}]}
+        raw = self.out / "responses" / f"{fp}.json"
+        raw.write_text(json.dumps(envelope))
+        renv = {"status_code": 20000, "cost": 0, "tasks": [
+            {"id": {e["tag"]: e["task_id"] for e in subs.values()}[rtask["tag"]],
+             "status_code": 20000, "data": rtask, "result": []}]}
+        response = self._norm(renv, rtask)
+        response["_actual_cost"] = subs[rfp]["actual_usd"]
+        self.append_event({"event": "response", "request_sha256": fp,
+                           "tag": task["tag"], "actual_usd": 0,
+                           "submission_cost_usd": subs[fp]["actual_usd"],
+                           "envelope_sha256": digest(raw), "response": response})
+        return fp
+
+    def _validate_completed(self):
+        validate_completed_identity(
+            tasks=self.tasks, submissions=load_submissions(self.ledger),
+            ledger=self.ledger, output=self.out, normalize=self._norm)
+
+    def test_completed_valid_control_and_queued_only_pending_preserved(self):
+        self.run_queue()
+        self._complete(0)  # task 2 stays queued-only pending
+        self._validate_completed()  # must not raise
+        completed, _ = load_ledger(self.ledger)
+        self.assertEqual(len(completed), 1)
+
+    def test_completed_other_task_raw_and_ledger_together_refused(self):
+        self.run_queue()
+        self._complete(0, env_idx=1, response_idx=1)
+        with self.assertRaisesRegex(ValueError, "completed"):
+            self._validate_completed()
+
+    def test_completed_raw_alone_swapped_refused(self):
+        self.run_queue()
+        self._complete(0, env_idx=1)
+        with self.assertRaisesRegex(ValueError, "completed"):
+            self._validate_completed()
+
+    def test_completed_ledger_response_alone_swapped_refused(self):
+        self.run_queue()
+        self._complete(0, response_idx=1)
+        with self.assertRaisesRegex(ValueError, "completed"):
+            self._validate_completed()
+
+    def test_completed_response_before_queued_refused(self):
+        self.run_queue()
+        self._complete(0)
+        ev = self.events()
+        resp = [e for e in ev if e["event"] == "response"]
+        rest = [e for e in ev if e["event"] != "response"]
+        first_queued = next(i for i, e in enumerate(rest) if e["event"] == "queued")
+        reordered = rest[:first_queued] + resp + rest[first_queued:]
+        self.ledger.write_text("".join(json.dumps(e) + "\n" for e in reordered))
+        with self.assertRaisesRegex(ValueError, "order"):
+            self._validate_completed()
+
+    def test_completed_missing_queued_refused(self):
+        self.run_queue()
+        fp = self._complete(0)
+        ev = [e for e in self.events()
+              if not (e["event"] == "queued" and e["request_sha256"] == fp)]
+        self.ledger.write_text("".join(json.dumps(e) + "\n" for e in ev))
+        with self.assertRaisesRegex(ValueError, "completed"):
+            self._validate_completed()
+
+    def test_completed_reciprocal_two_task_swap_refused(self):
+        self.run_queue()
+        self._complete(0, env_idx=1, response_idx=1)
+        self._complete(1, env_idx=0, response_idx=0)
+        with self.assertRaisesRegex(ValueError, "completed"):
+            self._validate_completed()
 
     def test_get_returning_other_request_refused_before_credit(self):
         self.run_queue()
