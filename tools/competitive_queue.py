@@ -127,6 +127,12 @@ def load_submissions(ledger: Path):
                     "request in its batch receipt (swapped identity)")
             if abs(float(row.get("cost") or 0) - float(event.get("actual_usd") or 0)) > 1e-9:
                 raise ValueError("Saved queue ledger cost does not match its batch receipt row")
+            _ack_data = row.get("data") if isinstance(row.get("data"), dict) else None
+            if _ack_data is not None and _ack_data.get("location_coordinate") is not None \
+                    and _parse_point(_ack_data.get("location_coordinate")) is None:
+                raise ValueError(
+                    "Saved queue acknowledgement carries an invalid point; "
+                    "identity unproven on reload")
             submissions[event["request_sha256"]] = event
     return submissions
 
@@ -174,59 +180,112 @@ def validate_submission_identity(*, tasks, submissions, output):
                 "receipt row for its request (swapped identity)")
         if abs(float(row.get("cost") or 0) - float(event.get("actual_usd") or 0)) > 1e-9:
             raise ValueError("Saved queue ledger cost does not match its batch receipt row")
+        # Same echo rule as batch acceptance: a contradictory
+        # acknowledgement echo (point, OS, language, depth, ...)
+        # defeats the saved association before any new transport.
+        _require_echo_identity(row.get("data"), task,
+                               require_keyword=True,
+                               context="Saved queue acknowledgement")
 
 
 _PENDING_STATUS_CODES = (20100, 20101, 20102, 40601, 40602)
 
 
-def _require_returned_identity(returned_task, request):
-    """D1 returned-request identity, established BEFORE any
-    normalization can fill fields. Standard completions only:
-    the returned task must carry an object echo whose keyword
-    and location_coordinate are present and exact, and every
-    echoed request field (tag, device, OS) present must agree.
-    Absent, non-object, or conflicting identity refuses -- a
-    legitimate class that never echoes the key is held, never
-    credited by copying the request into the response."""
-    data = returned_task.get("data") if isinstance(returned_task, dict) else None
+_MOBILE_OS = {"android", "ios"}
+_DESKTOP_OS = {"windows", "macos", "mac os", "linux"}
+_ECHO_FIELDS = ("keyword", "tag", "device", "os", "language_code", "depth")
+
+
+def _parse_point(value):
+    """Strict coordinate format: 'lat,lng' or 'lat,lng,<zoom>z'.
+    Equivalent decimal formatting of the same point is fine;
+    appended/invalid components are not a point at all."""
+    from decimal import Decimal, InvalidOperation
+    if type(value) is not str:
+        return None
+    parts = [p.strip() for p in value.split(",")]
+    if len(parts) not in (2, 3) or any(not p for p in parts):
+        return None
+    if len(parts) == 3 and not re.fullmatch(r"\d{1,2}z?", parts[2]):
+        return None
+    try:
+        lat, lng = Decimal(parts[0]), Decimal(parts[1])
+    except InvalidOperation:
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    return (lat, lng)
+
+
+def _require_echo_identity(data, request, *, require_keyword, context):
+    """One comparison rule at every boundary (batch acceptance,
+    saved-submission validation, completed GET, completed
+    reload): every identity-bearing echo must agree with the
+    exact saved request. Genuine omissions stay omissions (sparse
+    completion is proved by fingerprint + unique acknowledgement
+    + returned ID/keyword around this check); a PRESENT echo can
+    never contradict -- including an OS echo the request omitted
+    when it is incompatible with the requested device."""
     if not isinstance(data, dict):
         raise ValueError(
-            "Standard completion returned no request identity "
+            f"{context} returned no request identity "
             "(absent or non-object task data); credit held")
-    if request.get("keyword") is not None and data.get("keyword") != request.get("keyword"):
+    if require_keyword and request.get("keyword") is not None \
+            and data.get("keyword") != request.get("keyword"):
         raise ValueError(
-            "Standard completion returned request keyword does not "
+            f"{context} returned request keyword does not "
             "match the exact saved request; credit refused")
-    if request.get("location_coordinate") is not None \
-            and data.get("location_coordinate") is not None:
-        # Coordinates compare as exact decimal lat/lng (a trailing
-        # zoom/format difference is not a different point; any
-        # different point is a conflicting returned identity). The
-        # maps provider class that never echoes the coordinate is
-        # associated independently instead: exact saved-request
-        # fingerprint + unique acknowledgement ID + exact keyword
-        # (all enforced around this check). A PRESENT coordinate
-        # can never conflict.
-        def _point(value):
-            parts = str(value).split(",")
-            if len(parts) < 2:
-                return None
-            try:
-                from decimal import Decimal
-                return (Decimal(parts[0].strip()), Decimal(parts[1].strip()))
-            except Exception:
-                return None
-        if _point(data.get("location_coordinate")) is None \
-                or _point(data.get("location_coordinate")) != _point(request.get("location_coordinate")):
+    if data.get("location_coordinate") is not None:
+        echo_point = _parse_point(data.get("location_coordinate"))
+        if echo_point is None:
             raise ValueError(
-                "Standard completion returned request location_coordinate does not "
+                f"{context} returned request location_coordinate is not a "
+                "valid point; credit refused")
+        if request.get("location_coordinate") is not None \
+                and echo_point != _parse_point(request.get("location_coordinate")):
+            raise ValueError(
+                f"{context} returned request location_coordinate does not "
                 "match the exact saved request; credit refused")
-    for field in ("tag", "device", "os"):
-        if data.get(field) is not None and request.get(field) is not None \
-                and data.get(field) != request.get(field):
-            raise ValueError(
-                f"Standard completion returned request {field} conflicts "
-                "with the exact saved request; credit refused")
+    for field in _ECHO_FIELDS:
+        if field == "keyword":
+            continue
+        echoed = data.get(field)
+        if echoed is None:
+            continue
+        wanted = request.get(field)
+        if wanted is not None:
+            same = (echoed == wanted) or (
+                field == "depth" and str(echoed) == str(wanted))
+            if not same:
+                raise ValueError(
+                    f"{context} returned request {field} conflicts "
+                    "with the exact saved request; credit refused")
+        elif field == "os":
+            # Request omitted OS: only a device-compatible echo is
+            # a legitimate default. A mobile-only OS can never
+            # complete a desktop request (and vice versa).
+            echoed_l = str(echoed).strip().lower()
+            device = str(request.get("device") or "").strip().lower()
+            if device == "desktop" and echoed_l not in _DESKTOP_OS:
+                raise ValueError(
+                    f"{context} returned request os conflicts with the "
+                    "requested desktop device; credit refused")
+            if device == "mobile" and echoed_l not in _MOBILE_OS:
+                raise ValueError(
+                    f"{context} returned request os conflicts with the "
+                    "requested mobile device; credit refused")
+            if device not in ("desktop", "mobile"):
+                raise ValueError(
+                    f"{context} returned an OS echo the saved request "
+                    "cannot support; credit refused")
+
+
+def _require_returned_identity(returned_task, request):
+    """D1 returned-request identity at Standard completion,
+    established BEFORE any normalization can fill fields."""
+    data = returned_task.get("data") if isinstance(returned_task, dict) else None
+    _require_echo_identity(data, request, require_keyword=True,
+                           context="Standard completion")
     if returned_task.get("tag") is not None \
             and returned_task.get("tag") != request.get("tag"):
         raise ValueError("Standard completion returned tag conflicts; credit refused")
@@ -278,6 +337,24 @@ def validate_completed_identity(*, tasks, submissions, ledger, output, normalize
                 "Saved completed response has no queued acknowledgement; "
                 "completed identity unproven, do not credit")
         task_id = _require_provider_id(submission.get("task_id"), "saved in queue ledger")
+        # Acknowledgement-side echoes at reload, same rule: the
+        # queued row that supposedly acknowledges this fingerprint
+        # must not contradict the saved request on any echoed field.
+        _sub_raw = Path(output) / "submissions" / f"{fp}.json"
+        if not _sub_raw.is_file():
+            raise ValueError("Saved queue submission missing at completed reload")
+        try:
+            _sub_env = json.loads(_sub_raw.read_text(encoding="utf-8"))
+        except ValueError:
+            raise ValueError("Saved queue submission envelope does not parse") from None
+        _ack_rows = [r for r in _envelope_rows(_sub_env).values()
+                     if r.get("id") == task_id]
+        if len(_ack_rows) != 1:
+            raise ValueError(
+                "Saved completed acknowledgement is not unique for its task ID")
+        _require_echo_identity(_ack_rows[0].get("data"), task,
+                               require_keyword=True,
+                               context="Saved queue acknowledgement")
         entry = entries[-1][1]
         if entry.get("tag") != task.get("tag"):
             raise ValueError("Saved completed response tag does not match its request")
@@ -372,6 +449,19 @@ def process_queue(*, tasks, completed, submissions, output, append_event,
         queued_events = []
         for task, fp in batch:
             result = by_key[_row_key(task)]
+            # ENTIRE batch validated before queued credit: every
+            # identity-bearing acknowledgement echo must agree
+            # with its saved request. A post-POST conflict keeps
+            # the raw receipts + reservations (already written)
+            # with ZERO queued credit for this batch.
+            try:
+                _require_echo_identity(result.get("data"), task,
+                                       require_keyword=True,
+                                       context="Queue acknowledgement")
+            except ValueError as exc:
+                raise ValueError(
+                    f"{exc}; possibly billed submission preserved "
+                    "for reconciliation (zero queued credit)") from None
             if result["id"] in prior_ids:
                 raise ValueError(
                     "Ambiguous provider task identity: batch reuses a "

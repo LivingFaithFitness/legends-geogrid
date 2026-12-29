@@ -141,6 +141,7 @@ class QueueIdentityTests(unittest.TestCase):
         self.calls = []
         self.ack_ids = ["a1", "b2"]
         self.reorder_ack = False
+        self.ack_mutate = None
 
     def append_event(self, entry):
         with self.ledger.open("a", encoding="utf-8") as fh:
@@ -154,8 +155,11 @@ class QueueIdentityTests(unittest.TestCase):
     def api(self, endpoint, payload=None, **kwargs):
         self.calls.append(endpoint)
         if endpoint == POST_ENDPOINT:
-            rows = [{"id": self.ack_ids[i], "status_code": 20100, "cost": .0006, "data": t}
+            rows = [{"id": self.ack_ids[i], "status_code": 20100, "cost": .0006,
+                     "data": dict(t)}
                     for i, t in enumerate(payload)]
+            if self.ack_mutate:
+                self.ack_mutate(rows)
             if self.reorder_ack:
                 rows = list(reversed(rows))
             return {"status_code": 20000, "cost": round(.0006 * len(rows), 6), "tasks": rows}
@@ -392,9 +396,9 @@ class QueueIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completed"):
             self._validate_completed()
 
-    def _complete_with_data(self, data):
+    def _complete_with_data(self, data, tasks=None):
         subs = load_submissions(self.ledger)
-        task, fp = self.tasks[0]
+        task, fp = (tasks or self.tasks)[0]
         envelope = {"status_code": 20000, "cost": 0, "tasks": [
             {"id": subs[fp]["task_id"], "status_code": 20000,
              "data": data, "result": []}]}
@@ -426,6 +430,82 @@ class QueueIdentityTests(unittest.TestCase):
         bad = {**task, "location_coordinate": "39.0000000,-122.0000000,14z"}
         self._complete_with_data(bad)
         with self.assertRaisesRegex(ValueError, "location_coordinate"):
+            self._validate_completed()
+
+    def test_ack_conflicting_point_zero_queued_credit(self):
+        def mutate(rows):
+            rows[0]["data"]["location_coordinate"] = "47.0000000,-122.0000000,14z"
+        self.ack_mutate = mutate
+        with self.assertRaisesRegex(ValueError, "zero queued credit"):
+            self.run_queue()
+        kinds = [e["event"] for e in self.events()]
+        self.assertEqual(kinds, ["reserve", "reserve"])
+        self.assertEqual(len(list((self.out / "submissions").glob("*.json"))), 2)
+        self.assertEqual(self.get_ids(), [])
+
+    def test_reload_ack_conflicting_point_refused_zero_calls(self):
+        self.run_queue()
+        for sub in (self.out / "submissions").glob("*.json"):
+            env = json.loads(sub.read_text())
+            env["tasks"][0]["data"]["location_coordinate"] = "47.0000000,-122.0000000,14z"
+            sub.write_text(json.dumps(env))
+        events = self.events()
+        for e in events:
+            if e["event"] == "queued":
+                e["envelope_sha256"] = digest(
+                    self.out / "submissions" / f"{e['request_sha256']}.json")
+        self.ledger.write_text("".join(json.dumps(e) + "\n" for e in events))
+        subs = load_submissions(self.ledger)
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, "location_coordinate"):
+            self.run_queue(submissions=subs, get_only=True)
+        self.assertEqual(self.calls, [])
+
+    def _rich_tasks(self, suffix, **over):
+        tasks = []
+        for kw, tag in (("alpha gym", "csp_001"), ("beta gym", "csp_002")):
+            task = {"keyword": kw, "tag": tag,
+                    "location_coordinate": "38.0000000,-122.0000000,14z",
+                    "device": "desktop", "language_code": "en", "depth": 20}
+            task.update(over)
+            tasks.append((task, fingerprint_task(task, POST_ENDPOINT)))
+        self.tasks = tasks
+        self.run_queue()
+        return tasks
+
+    def test_completion_echo_os_ios_on_desktop_refused(self):
+        tasks = self._rich_tasks("os")
+        data = {**tasks[0][0], "os": "ios"}
+        self._complete_with_data(data, tasks)
+        with self.assertRaisesRegex(ValueError, "desktop device"):
+            self._validate_completed()
+
+    def test_completion_echo_language_and_depth_refused(self):
+        for field, bad in (("language_code", "fr"), ("depth", 10)):
+            with self.subTest(field=field):
+                self.setUp()
+                tasks = self._rich_tasks(field)
+                self._complete_with_data({**tasks[0][0], field: bad}, tasks)
+                with self.assertRaisesRegex(ValueError, field):
+                    self._validate_completed()
+
+    def test_completion_coordinate_appended_component_refused(self):
+        tasks = self._rich_tasks("coord")
+        data = {**tasks[0][0],
+                "location_coordinate": "38.0000000,-122.0000000,14z,extra"}
+        self._complete_with_data(data, tasks)
+        with self.assertRaisesRegex(ValueError, "not a valid point"):
+            self._validate_completed()
+
+    def test_completion_sparse_and_explicit_os_neighbors(self):
+        tasks = self._rich_tasks("sparse")
+        self._complete_with_data({"keyword": tasks[0][0]["keyword"],
+                                  "tag": tasks[0][0]["tag"]}, tasks)
+        self._validate_completed()  # sparse neighbor: must not raise
+        self.setUp()
+        tasks = self._rich_tasks("explicit", device="mobile", os="android")
+        self._complete_with_data({**tasks[0][0], "os": "ios"}, tasks)
+        with self.assertRaisesRegex(ValueError, "os conflicts"):
             self._validate_completed()
 
     def test_get_returning_other_request_refused_before_credit(self):
