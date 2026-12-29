@@ -33,6 +33,30 @@ TIER2_HEADS = {"q1", "q7", "q8", "q15", "q17"}
 # approve itself: callers must supply the approved table object
 # and it must hash to this pin.
 TIER2_APPROVED_TABLE_DIGEST = "8e0a11016d4bbcf2d0fac6ce1b92b564480d3b9b192ff39eda15f4f3e1a2a6c1"
+TIER2_APPROVED_TABLE_RAW_SHA256 = "45bc3ee5d9862f4ed3d3cb6e29e318dbbcf20744d7a4a75410db28b5f0d68354"
+
+
+def _tier2_representative_points(frozen):
+    """The exact 3 representative frozen points (three nearest
+    distinct-coord origins to the target; nearest first, rest
+    south-to-north) -- mirrors the pilot probe generator."""
+    origins = frozen.get('origins') or []
+    target = frozen.get('target_business') or {}
+    def dist(o):
+        kx = math.cos(math.radians(o['lat'])) * 111.32
+        return math.hypot((o['lat'] - target['lat']) * 110.57,
+                          (o['lng'] - target['lng']) * kx)
+    ranked = sorted(origins, key=lambda o: (dist(o), o['origin_id']))
+    reps, seen = [], set()
+    for o in ranked:
+        key = (o['lat'], o['lng'])
+        if key not in seen:
+            reps.append(o); seen.add(key)
+        if len(reps) == 3:
+            break
+    require(len(reps) == 3, 'tier2 frozen plan has fewer than 3 representative origins')
+    rest = sorted(reps[1:], key=lambda o: (o['lat'], o['origin_id']))
+    return {(float(o['lat']), float(o['lng'])) for o in [reps[0]] + rest}
 
 
 def _canon_bytes(value):
@@ -149,7 +173,8 @@ def pointer(doc, path):
     return doc
 
 
-def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None):
+def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
+             tier2_frozen_sha256=None):
     path=Path(path).resolve(); root=path.parent
     plan=json.loads(path.read_text(encoding="utf-8-sig"))
     require(plan.get("schema")==SCHEMA,"unsupported study schema")
@@ -232,6 +257,36 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None):
     for k in ('language_code','se_domain','geography_reason','decision'):nonempty(settings.get(k),k)
     t2 = load_tier2_table(plan, approved_table=tier2_approved_table)
     t2_rows = t2[0] if t2 else None
+    _t2_task_ids = set()
+    _t2_rep_points = None
+    if t2_rows is not None:
+        # Focused close A: a Tier-2 study validates only against
+        # the governed frozen plan supplied independently (dict +
+        # exact file digest). Study-carried lane/table claims are
+        # compared to recomputed frozen identities, never taken
+        # as their own proof.
+        require(tier2_frozen is not None and tier2_frozen_sha256,
+                'tier2 validation requires the governed frozen plan and its digest')
+        _lane0 = plan.get('tier2_lane') or {}
+        require(_lane0.get('frozen_plan_sha256') == tier2_frozen_sha256
+                and _lane0.get('plan_sha256') == tier2_frozen_sha256,
+                'tier2 lane frozen-plan digest does not match the governed plan')
+        require(_lane0.get('member_table_raw_sha256') == TIER2_APPROVED_TABLE_RAW_SHA256
+                and _lane0.get('member_table_canonical_digest') == TIER2_APPROVED_TABLE_DIGEST,
+                'tier2 lane member-table digests are not the approved pins')
+        _fs0 = tier2_frozen.get('measurement_settings') or {}
+        require(_lane0.get('settings_digest') == hashlib.sha256(
+            json.dumps(_fs0, sort_keys=True).encode()).hexdigest(),
+            'tier2 lane settings digest does not recompute from the frozen plan')
+        for _k, _fk in (('device', 'device'), ('os', 'os'), ('depth', 'depth'),
+                        ('zoom', 'zoom'), ('language_code', 'language_code'),
+                        ('se_domain', 'se_domain'),
+                        ('search_this_area', 'search_this_area')):
+            require(settings.get(_k) == _fs0.get(_fk),
+                    f'tier2 study setting {_k} does not match the frozen plan')
+        require(settings.get('method') == _fs0.get('method'),
+                'tier2 study method does not match the frozen plan')
+        _t2_rep_points = _tier2_representative_points(tier2_frozen)
     selected=[];seen=set(); shared_points=[None]; themes=set()
     def check_query_evidence(query,term, evidence_role="current-offering",
                              claim_mapping=None):
@@ -250,10 +305,17 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None):
         demand_id=query.get('demand_source');require(demand_id in sources and sources[demand_id]['kind']=='demand','demand research required')
         demand_task=docs[demand_id]['tasks'][0]
         require(term in demand_task.get('data',{}).get('keywords',[]),'demand request does not include query')
+        if t2_rows is not None:
+            _want_kw=[q['query'] for q in tier2_frozen.get('query_selection') or []]
+            require(demand_task.get('data',{}).get('keywords')==_want_kw and len(_want_kw)==17,'tier2 demand request is not the exact ordered 17 frozen queries')
+            require(isinstance(demand_task.get('result'),list) and len(demand_task['result'])==17,'tier2 demand result does not support all 17 requested keywords')
         nonempty(query.get('demand_scope'),'demand geography/time scope')
         nonempty(query.get('intent_assessment'),'intent assessment')
         nonempty(query.get('limitations'),'query limitations')
-        pilot=query.get('pilot_sources',[]);require(len(set(pilot))>=3,'at least three pilot origins required per selected query')
+        pilot=query.get('pilot_sources',[])
+        if t2_rows is not None:
+            require(len(pilot)==3 and len(set(pilot))==3,'tier2 requires exactly 3 pilot origins per query (extras refuse before slicing)')
+        require(len(set(pilot))>=3,'at least three pilot origins required per selected query')
         points=set()
         for pid in pilot:
             require(pid in sources and sources[pid]['kind']=='maps_probe','pilot evidence required')
@@ -268,15 +330,16 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None):
             require(data.get('device')==settings['device'] and data.get('search_this_area')==settings['search_this_area'],'pilot settings mismatch')
             if t2_rows is not None:
                 require(type(task.get('id')) is str and task.get('id'),'tier2 pilot saved task identity required')
+                require(task['id'] not in _t2_task_ids,'tier2 pilot task ID duplicated across positions')
+                _t2_task_ids.add(task['id'])
                 require(settings.get('os'),'tier2 study settings must bind planned OS')
                 require(data.get('os')==settings.get('os'),'tier2 pilot OS mismatch')
-                if tier2_frozen is not None:
-                    _fo={(float(o['lat']),float(o['lng'])) for o in tier2_frozen.get('origins') or []}
-                    require((lat,lng) in _fo,'tier2 pilot origin is not an exact frozen origin')
             require(data.get('depth')==settings['depth'],'pilot depth mismatch')
             require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
             points.add((lat,lng))
         require(len(points)>=3,'pilot origins must be distinct')
+        if t2_rows is not None:
+            require(points==_t2_rep_points,'tier2 pilot origins are not the exact representative frozen points')
         if shared_points[0] is None: shared_points[0]=points
         require(points==shared_points[0],'selected queries need shared pilot origins')
         reviews=query.get('intent_evidence',[]);require(reviews,'intent assessment needs returned-result citations')
@@ -379,6 +442,11 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None):
             require(_lane.get('origins_digest') == hashlib.sha256(
                 '\n'.join(_oids).encode()).hexdigest(),
                 'tier2 lane origins digest does not match the frozen plan')
+        _probe_sources=[s for s in sources.values() if s['kind']=='maps_probe']
+        require(len(_probe_sources)==51,'tier2 requires exactly 51 probe sources (17x3); extras refuse')
+        _cited=[pid for q in t2_validated for pid in (q.get('pilot_sources') or [])]
+        require(len(_cited)==51 and len(set(_cited))==51,'tier2 probe sources must each be cited exactly once')
+        require(len(_t2_task_ids)==51,'tier2 requires exactly 51 attributable successful pilot tasks')
         validated = t2_validated
         grouped = [q for q in t2_validated if not q.get('selected')]
         member_table_receipt = {'version': TIER2_TABLE_VERSION,
