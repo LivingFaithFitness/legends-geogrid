@@ -167,13 +167,14 @@ def validate_lineage(
         # Tier-2: exact one-to-one membership in BOTH directions plus
         # binding ties. Extras in the validated set refuse, not just
         # missing scan queries. (Separate from the Tier-1 binding.)
-        from study_contract import tier2_table_digest
+        from study_contract import tier2_table_digest, TIER2_APPROVED_TABLE_DIGEST
         lane = receipt.get("tier2_lane") or {}
         if frozen_plan_sha256 != lane.get("frozen_plan_sha256"):
             raise ValueError("Tier-2 study is not bound to this frozen plan")
         table = sp_data.get("tier2_member_table") or {}
-        if member_table.get("digest") != tier2_table_digest(table):
-            raise ValueError("Tier-2 member table digest mismatch at collector")
+        if member_table.get("digest") != tier2_table_digest(table) \
+                or tier2_table_digest(table) != TIER2_APPROVED_TABLE_DIGEST:
+            raise ValueError("Tier-2 member table is not the independently approved table at collector")
         adapted_set = {q["query"] for q in adapted["queries"]}
         if set(validated) != adapted_set or len(validated) != 17:
             raise ValueError("Tier-2 collector membership is not exact in both directions")

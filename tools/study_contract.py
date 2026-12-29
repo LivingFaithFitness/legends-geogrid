@@ -27,6 +27,12 @@ TIER1_GROUPED_BINDING = {
 
 TIER2_TABLE_VERSION = "tier2-member-table/v1"
 TIER2_HEADS = {"q1", "q7", "q8", "q15", "q17"}
+# Independently approved member table (canonical version/themes/
+# rows digest; precise-mapping revision under the owner-released
+# Tier-2 correction, 2026-12-28). An embedded table can never
+# approve itself: callers must supply the approved table object
+# and it must hash to this pin.
+TIER2_APPROVED_TABLE_DIGEST = "8e0a11016d4bbcf2d0fac6ce1b92b564480d3b9b192ff39eda15f4f3e1a2a6c1"
 
 
 def _canon_bytes(value):
@@ -59,11 +65,25 @@ def tier2_table_digest(table):
          "rows": table["rows"]})).hexdigest()
 
 
-def load_tier2_table(plan):
-    """Return validated (rows_by_query, digest) or None for non-Tier-2."""
+def load_tier2_table(plan, approved_table=None):
+    """Return validated (rows_by_query, digest) or None for non-Tier-2.
+
+    Tier-2 studies validate ONLY against an independently supplied
+    approved table object whose canonical digest equals the pin;
+    the study-embedded copy must then match it exactly. Without
+    that supply the Tier-2 route refuses (compatibility hold) --
+    final collector integration is a separately accepted step."""
     table = plan.get("tier2_member_table")
     if table is None:
         return None
+    require(approved_table is not None,
+            "independent approved member table required; embedded table "
+            "alone cannot self-attest (Tier-2 compatibility hold)")
+    require(tier2_table_digest(approved_table) == TIER2_APPROVED_TABLE_DIGEST,
+            "supplied member table is not the independently approved table")
+    require(table.get("themes") == approved_table.get("themes")
+            and table.get("rows") == approved_table.get("rows"),
+            "embedded member table differs from the approved table")
     require(isinstance(table, dict)
             and table.get("version") == TIER2_TABLE_VERSION,
             "tier2 member table version mismatch")
@@ -86,6 +106,10 @@ def load_tier2_table(plan):
     lane = plan.get("tier2_lane") or {}
     require(isinstance(lane, dict) and lane.get("frozen_plan_sha256"),
             "tier2 study must bind its frozen plan digest")
+    for _field in ("lane_id", "market", "device", "os",
+                   "settings_digest", "origins_digest"):
+        require(lane.get(_field),
+                f"tier2 study lane identity incomplete: {_field}")
     return {r["query"]: r for r in rows}, tier2_table_digest(table)
 
 
@@ -125,7 +149,7 @@ def pointer(doc, path):
     return doc
 
 
-def validate(path, now=None):
+def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None):
     path=Path(path).resolve(); root=path.parent
     plan=json.loads(path.read_text(encoding="utf-8-sig"))
     require(plan.get("schema")==SCHEMA,"unsupported study schema")
@@ -206,7 +230,7 @@ def validate(path, now=None):
     require(settings.get('device') in ('desktop','mobile'),'device required')
     require(type(settings.get('search_this_area'))==bool,'search_this_area required')
     for k in ('language_code','se_domain','geography_reason','decision'):nonempty(settings.get(k),k)
-    t2 = load_tier2_table(plan)
+    t2 = load_tier2_table(plan, approved_table=tier2_approved_table)
     t2_rows = t2[0] if t2 else None
     selected=[];seen=set(); shared_points=[None]; themes=set()
     def check_query_evidence(query,term, evidence_role="current-offering",
@@ -242,6 +266,13 @@ def validate(path, now=None):
             require(abs(lat-business['lat'])<1 and abs(lng-business['lng'])<1,'pilot is in a different market')
             require(coordinate[2].rstrip('z')==str(settings['zoom']),'pilot zoom mismatch')
             require(data.get('device')==settings['device'] and data.get('search_this_area')==settings['search_this_area'],'pilot settings mismatch')
+            if t2_rows is not None:
+                require(type(task.get('id')) is str and task.get('id'),'tier2 pilot saved task identity required')
+                require(settings.get('os'),'tier2 study settings must bind planned OS')
+                require(data.get('os')==settings.get('os'),'tier2 pilot OS mismatch')
+                if tier2_frozen is not None:
+                    _fo={(float(o['lat']),float(o['lng'])) for o in tier2_frozen.get('origins') or []}
+                    require((lat,lng) in _fo,'tier2 pilot origin is not an exact frozen origin')
             require(data.get('depth')==settings['depth'],'pilot depth mismatch')
             require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
             points.add((lat,lng))
@@ -333,6 +364,21 @@ def validate(path, now=None):
                                      row.get('claim_mapping'))
             validated_roles[term] = row['evidence_role']
             t2_validated.append(query)
+        if tier2_frozen is not None:
+            _lane = plan.get('tier2_lane') or {}
+            _fs = (tier2_frozen.get('measurement_settings')
+                   or tier2_frozen.get('settings') or {})
+            require(_lane.get('market') == tier2_frozen.get('market_id')
+                    and _lane.get('device') == _fs.get('device')
+                    and _lane.get('os') == _fs.get('os')
+                    and _lane.get('tier') == tier2_frozen.get('tier')
+                    and _lane.get('cohort') == tier2_frozen.get('cohort_id'),
+                    'tier2 lane identity does not match the frozen plan lane')
+            _oids = sorted(str(o.get('origin_id') or o.get('tag') or o.get('id'))
+                           for o in tier2_frozen.get('origins') or [])
+            require(_lane.get('origins_digest') == hashlib.sha256(
+                '\n'.join(_oids).encode()).hexdigest(),
+                'tier2 lane origins digest does not match the frozen plan')
         validated = t2_validated
         grouped = [q for q in t2_validated if not q.get('selected')]
         member_table_receipt = {'version': TIER2_TABLE_VERSION,
