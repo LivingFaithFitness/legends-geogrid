@@ -54,6 +54,14 @@ def _envelope_rows(envelope):
                 "acknowledges more than one request in a batch")
         seen_ids[task_id] = row
         key = _row_key(row.get("data"))
+        # Conflicting tag representations (outer task tag vs the
+        # nested request echo) can never coexist: the outer tag
+        # must not override the authenticated keyword/tag
+        # association at any acknowledgement boundary.
+        if row.get("tag") is not None and row.get("tag") != key[1]:
+            raise ValueError(
+                "Conflicting acknowledgement tag representations: outer "
+                "task tag disagrees with its nested request echo")
         if key in by_key:
             raise ValueError(
                 "Ambiguous provider task identity: duplicate request "
@@ -193,28 +201,69 @@ _PENDING_STATUS_CODES = (20100, 20101, 20102, 40601, 40602)
 
 _MOBILE_OS = {"android", "ios"}
 _DESKTOP_OS = {"windows", "macos", "mac os", "linux"}
-_ECHO_FIELDS = ("keyword", "tag", "device", "os", "language_code", "depth")
+
+# One field policy for every echo boundary, enumerated from the
+# producer (competitive_collect.make_task_payload): keyword,
+# location_coordinate, depth, device, language_code, se_domain,
+# search_this_area, search_places, tag, optional os, and Standard
+# priority. Typed comparisons below name the legitimate
+# representations per field; a genuine omission stays an omission
+# and no represented value may contradict (or silently extend)
+# the submitted request. When the producer gains a field, it MUST
+# gain a comparison -- or a stated justified-omission -- here in
+# the same change: a produced field with no policy is a defect.
+_STRING_ECHO_FIELDS = ("tag", "device", "os", "language_code", "se_domain")
+_INT_ECHO_FIELDS = ("depth", "priority")
+_BOOL_ECHO_FIELDS = ("search_this_area", "search_places")
 
 
 def _parse_point(value):
     """Strict coordinate format: 'lat,lng' or 'lat,lng,<zoom>z'.
-    Equivalent decimal formatting of the same point is fine;
-    appended/invalid components are not a point at all."""
+
+    Returns (lat, lng, zoom) with Decimal axes and zoom as int, or
+    None when no explicit zoom component is present. Equivalent
+    decimal formatting of the same point is fine; appended or
+    invalid components are not a point at all."""
     from decimal import Decimal, InvalidOperation
     if type(value) is not str:
         return None
     parts = [p.strip() for p in value.split(",")]
     if len(parts) not in (2, 3) or any(not p for p in parts):
         return None
-    if len(parts) == 3 and not re.fullmatch(r"\d{1,2}z?", parts[2]):
-        return None
+    zoom = None
+    if len(parts) == 3:
+        match = re.fullmatch(r"(\d{1,2})z?", parts[2])
+        if not match:
+            return None
+        zoom = int(match.group(1))
     try:
         lat, lng = Decimal(parts[0]), Decimal(parts[1])
     except InvalidOperation:
         return None
     if not (-90 <= lat <= 90 and -180 <= lng <= 180):
         return None
-    return (lat, lng)
+    return (lat, lng, zoom)
+
+
+def _int_representation(value):
+    """Legitimate integer representations only: a JSON int (never
+    a bool) or a plain decimal digit string. Floats and every
+    other type are not the submitted integer setting."""
+    if type(value) is int:
+        return value
+    if type(value) is str and re.fullmatch(r"-?\d+", value.strip()):
+        return int(value.strip())
+    return None
+
+
+def _typed_field_equal(field, echoed, wanted):
+    if field in _STRING_ECHO_FIELDS:
+        return type(echoed) is str and type(wanted) is str and echoed == wanted
+    if field in _BOOL_ECHO_FIELDS:
+        return type(echoed) is bool and type(wanted) is bool and echoed == wanted
+    echo_int = _int_representation(echoed)
+    want_int = _int_representation(wanted)
+    return echo_int is not None and echo_int == want_int
 
 
 def _require_echo_identity(data, request, *, require_keyword, context):
@@ -241,22 +290,31 @@ def _require_echo_identity(data, request, *, require_keyword, context):
             raise ValueError(
                 f"{context} returned request location_coordinate is not a "
                 "valid point; credit refused")
-        if request.get("location_coordinate") is not None \
-                and echo_point != _parse_point(request.get("location_coordinate")):
+        if request.get("location_coordinate") is not None:
+            want_point = _parse_point(request.get("location_coordinate"))
+            if want_point is None or echo_point[:2] != want_point[:2]:
+                raise ValueError(
+                    f"{context} returned request location_coordinate does not "
+                    "match the exact saved request; credit refused")
+            # Explicit zoom is part of the submitted definition:
+            # equal decimal axes with a different represented zoom
+            # are a different request. An echo that merely omits
+            # the zoom component stays a genuine omission.
+            if echo_point[2] is not None and echo_point[2] != want_point[2]:
+                raise ValueError(
+                    f"{context} returned request location_coordinate zoom "
+                    "conflicts with the exact saved request; credit refused")
+        elif echo_point[2] is not None:
             raise ValueError(
-                f"{context} returned request location_coordinate does not "
-                "match the exact saved request; credit refused")
-    for field in _ECHO_FIELDS:
-        if field == "keyword":
-            continue
+                f"{context} returned an explicit location_coordinate zoom "
+                "the saved request cannot support; credit refused")
+    for field in (_STRING_ECHO_FIELDS + _INT_ECHO_FIELDS + _BOOL_ECHO_FIELDS):
         echoed = data.get(field)
         if echoed is None:
             continue
         wanted = request.get(field)
         if wanted is not None:
-            same = (echoed == wanted) or (
-                field == "depth" and str(echoed) == str(wanted))
-            if not same:
+            if not _typed_field_equal(field, echoed, wanted):
                 raise ValueError(
                     f"{context} returned request {field} conflicts "
                     "with the exact saved request; credit refused")
@@ -264,7 +322,11 @@ def _require_echo_identity(data, request, *, require_keyword, context):
             # Request omitted OS: only a device-compatible echo is
             # a legitimate default. A mobile-only OS can never
             # complete a desktop request (and vice versa).
-            echoed_l = str(echoed).strip().lower()
+            if type(echoed) is not str:
+                raise ValueError(
+                    f"{context} returned request os conflicts "
+                    "with the exact saved request; credit refused")
+            echoed_l = echoed.strip().lower()
             device = str(request.get("device") or "").strip().lower()
             if device == "desktop" and echoed_l not in _DESKTOP_OS:
                 raise ValueError(
@@ -278,6 +340,16 @@ def _require_echo_identity(data, request, *, require_keyword, context):
                 raise ValueError(
                     f"{context} returned an OS echo the saved request "
                     "cannot support; credit refused")
+        else:
+            # A represented setting the request never submitted
+            # silently extends the effective request; no such
+            # contradiction may be discarded. (Standard priority
+            # is a submitted service setting: consistency is
+            # required whenever it is represented, without
+            # inferring any fee from it.)
+            raise ValueError(
+                f"{context} returned an unrequested {field} echo the "
+                "saved request cannot support; credit refused")
 
 
 def _require_returned_identity(returned_task, request):
