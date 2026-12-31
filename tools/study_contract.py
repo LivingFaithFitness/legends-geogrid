@@ -59,12 +59,19 @@ def _substantive_number(v):
 
 
 def _rating_substantive(v):
+    # A rating qualifies only through a genuine MEASURED value: a
+    # finite non-Boolean number at value/rating. Scale metadata
+    # (rating_max and kin) alone is non-evidence. Nested counts,
+    # where they qualify, must be nonnegative integers with
+    # Booleans excluded (mirror of the pilot tier2_common rule).
     if _substantive_number(v):
         return True
     if isinstance(v, dict):
-        return any(_substantive_number(v.get(k)) for k in
-                   ('value', 'rating', 'votes_count', 'reviews_count',
-                    'rating_max'))
+        if any(_substantive_number(v.get(k)) for k in
+               ('value', 'rating')):
+            return True
+        return any(type(v.get(k)) is int and v[k] >= 0 for k in
+                   ('votes_count', 'reviews_count'))
     return False
 
 
@@ -89,9 +96,10 @@ def _maps_item_substantive(item):
         return True
     if _rating_substantive(item.get('rating')):
         return True
-    rc = item.get('reviews_count')
-    if type(rc) is int and rc >= 0:
-        return True
+    for k in ('reviews_count', 'votes_count'):
+        rc = item.get(k)
+        if type(rc) is int and rc >= 0:
+            return True
     for k in ('rank_group', 'rank_absolute'):
         r = item.get(k)
         if type(r) is int and r >= 1:
