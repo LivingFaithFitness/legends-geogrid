@@ -49,6 +49,58 @@ TIER2_GOVERNED_PLANS = {
 }
 
 
+def _substantive_text(v):
+    return type(v) is str and bool(v.strip())
+
+
+def _substantive_number(v):
+    # type(True) is bool, never int: a Boolean cannot pose as a number.
+    return type(v) in (int, float) and math.isfinite(float(v))
+
+
+def _rating_substantive(v):
+    if _substantive_number(v):
+        return True
+    if isinstance(v, dict):
+        return any(_substantive_number(v.get(k)) for k in
+                   ('value', 'rating', 'votes_count', 'reviews_count',
+                    'rating_max'))
+    return False
+
+
+def _maps_item_substantive(item):
+    """One typed substantive-observation rule for a Maps result
+    item (mirror of the pilot tier2_common rule). A qualifying
+    item carries at least one genuine supported substantive
+    VALUE: non-blank text identity, a CID, a value-bearing
+    rating, a typed review count, a typed rank, or a finite
+    coordinate pair. Key presence, the structural type marker
+    alone, blanks/whitespace, null, wrong types, empty
+    containers, and a Boolean standing for a number never
+    qualify. Substantive OBSERVATION only; usable CITATION
+    (the quote rule in cite()) stays separate."""
+    if not isinstance(item, dict):
+        return False
+    for k in ('title', 'place_id', 'address', 'category', 'domain', 'url'):
+        if _substantive_text(item.get(k)):
+            return True
+    cid = item.get('cid')
+    if _substantive_text(cid) or (type(cid) is int and cid > 0):
+        return True
+    if _rating_substantive(item.get('rating')):
+        return True
+    rc = item.get('reviews_count')
+    if type(rc) is int and rc >= 0:
+        return True
+    for k in ('rank_group', 'rank_absolute'):
+        r = item.get(k)
+        if type(r) is int and r >= 1:
+            return True
+    lat, lng = item.get('latitude'), item.get('longitude')
+    return _substantive_number(lat) and _substantive_number(lng) \
+        and -90 <= float(lat) <= 90 and -180 <= float(lng) <= 180
+
+
 def _tier2_canonical_lane_id(plan_sha256):
     entry = TIER2_GOVERNED_PLANS.get(plan_sha256)
     require(entry is not None,
@@ -405,9 +457,9 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
                 require(data.get('se_domain')==settings.get('se_domain'),'tier2 pilot se_domain mismatch')
                 require(data.get('depth')==settings.get('depth') and type(data.get('depth')) is int,'tier2 pilot depth mismatch')
                 require(data.get('location_coordinate')==f"{lat:.7f},{lng:.7f},{settings['zoom']}z",'tier2 pilot coordinate is not the exact governed request coordinate')
-                require(any(isinstance(r,dict) and isinstance(r.get('items'),list) and r['items'] and all(isinstance(i,dict) for i in r['items']) and any({'type','title','cid','place_id','rating','reviews_count','latitude','longitude','address','category','domain','url','rank_group','rank_absolute'} & set(i) for i in r['items']) for r in task.get('result') or []),'tier2 pilot has no supported result evidence')
+                require(any(isinstance(r,dict) and isinstance(r.get('items'),list) and r['items'] and all(isinstance(i,dict) for i in r['items']) and any(_maps_item_substantive(i) for i in r['items']) for r in task.get('result') or []),'tier2 pilot has no supported result evidence')
             require(data.get('depth')==settings['depth'],'pilot depth mismatch')
-            require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
+            require(task.get('result') and any(isinstance(r,dict) and isinstance(r.get('items'),list) and any(_maps_item_substantive(i) for i in r['items'] if isinstance(i,dict)) for r in task['result'] if isinstance(r,dict)),'empty pilot cannot establish intent')
             points.add((lat,lng))
         require(len(points)>=3,'pilot origins must be distinct')
         if t2_rows is not None:
