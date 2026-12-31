@@ -35,6 +35,26 @@ TIER2_HEADS = {"q1", "q7", "q8", "q15", "q17"}
 TIER2_APPROVED_TABLE_DIGEST = "8e0a11016d4bbcf2d0fac6ce1b92b564480d3b9b192ff39eda15f4f3e1a2a6c1"
 TIER2_APPROVED_TABLE_RAW_SHA256 = "45bc3ee5d9862f4ed3d3cb6e29e318dbbcf20744d7a4a75410db28b5f0d68354"
 
+# Governed Tier-2 frozen-plan manifest (cohort A, six lanes):
+# plan file SHA-256 -> (market, device, os). The canonical lane
+# ID derives from the manifest entry alone; a study-carried lane
+# string is compared to it, never accepted as its own proof.
+TIER2_GOVERNED_PLANS = {
+    "ff5ba5ec1c403758e54b2c1718a2675809fc4d3d0c82163fd086e3a9fd9d1c7c": ("vallejo", "desktop", "windows"),
+    "8ef7780ffea8d922a9370d76cd2d66a11c8a1190543b83e11e7b6a81893c0776": ("vallejo", "mobile", "android"),
+    "a44fdf24a5556b0f235c3a5f3fff3e8ac60a22e42f04840d0d4c136c10a75c13": ("vallejo", "mobile", "ios"),
+    "1e2613b5509453f6087ec33627b9075a335021e29ddc1e8fbee68bad3a70c5fa": ("american-canyon", "desktop", "windows"),
+    "13aedbc93fe8e8f118f6e4d2d9e20ef863c00b8d27b2200d90a5d6aacddae9e8": ("american-canyon", "mobile", "android"),
+    "f250c33bc999333de41e06c80377cea1444078da40922640d8e1f28666ced880": ("american-canyon", "mobile", "ios"),
+}
+
+
+def _tier2_canonical_lane_id(plan_sha256):
+    entry = TIER2_GOVERNED_PLANS.get(plan_sha256)
+    require(entry is not None,
+            'tier2 frozen plan digest is not a governed Tier-2 plan')
+    return f"{entry[0]}-t2-{entry[1]}-{entry[2]}-A"
+
 
 def _tier2_representative_points(frozen):
     """The exact 3 representative frozen points (three nearest
@@ -186,6 +206,7 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
     mode=plan.get('evidence_mode','website_and_profile')
     require(mode in ('website_and_profile','profile_supported'),'invalid evidence_mode')
     restricted=mode=='profile_supported'
+    _is_t2 = plan.get("tier2_member_table") is not None
     sources={};docs={}
     for source in plan.get("sources",[]):
         sid=nonempty(source.get("id"),"source id")
@@ -206,6 +227,44 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
             tasks=envelope.get('tasks')
             require(isinstance(tasks,list) and tasks,'missing provider tasks')
             require(all(t.get('status_code')==20000 for t in tasks),'pending/failed provider task: '+sid)
+            if _is_t2 and source['kind'] in ('gbp','demand','maps_probe'):
+                # Saved-versus-returned identity, proven here: the
+                # staged saved-ID sidecar must equal the envelope's
+                # one strict-typed returned ID, and every original
+                # provider time in the envelope must be consistent.
+                require(len(tasks)==1,'tier2 envelope must carry exactly one task: '+sid)
+                _sidecar=file.with_suffix('.task-id')
+                require(_sidecar.is_file(),'tier2 saved task ID evidence missing: '+sid)
+                _saved=_sidecar.read_text(encoding='utf-8').strip()
+                require(type(tasks[0].get('id')) is str and tasks[0]['id']==_saved,
+                        'tier2 saved task ID does not match the returned ID: '+sid)
+                _stamps=[]
+                _vals=[tasks[0].get('datetime')]+[r.get('datetime') for r in tasks[0].get('result') or [] if isinstance(r,dict)]
+                for _v in _vals:
+                    if not _v:continue
+                    _s=datetime.fromisoformat(str(_v).strip().replace('Z','+00:00'))
+                    require(_s.tzinfo is not None,'tier2 provider time needs timezone: '+sid)
+                    _stamps.append(_s)
+                if source['kind']=='demand' and not _stamps:
+                    # Genuine demand shape: original time comes from
+                    # the staged retrieval receipt bound to these
+                    # exact bytes and this saved task.
+                    _rc=file.with_name('demand.retrieval-receipt.json')
+                    require(_rc.is_file(),'tier2 demand original retrieval receipt missing')
+                    _rd=json.loads(_rc.read_text(encoding='utf-8-sig'))
+                    require(_rd.get('schema')=='demand-retrieval-receipt/v1'
+                            and _rd.get('endpoint')=='keywords_data/google_ads/search_volume'
+                            and _rd.get('task_id')==_saved
+                            and _rd.get('envelope_sha256')==digest(file)
+                            and str(_rd.get('collection_run_attempt'))=='1'
+                            and isinstance(_rd.get('collection_run_id'),str)
+                            and bool(_rd['collection_run_id'])
+                            and _rd.get('retrieved_at')==source.get('observed_at'),
+                            'tier2 demand retrieval receipt does not bind this envelope/task/time')
+                    _stamps=[stamp]
+                require(_stamps,'tier2 envelope carries no original observation time: '+sid)
+                require((max(_stamps)-min(_stamps)).total_seconds()<=86400,
+                        'tier2 envelope carries conflicting original times: '+sid)
     required={'gbp','demand','maps_probe','website_attempt' if restricted else 'website'}
     require(required <= {s['kind'] for s in sources.values()},"required website, GBP, demand and Maps pilot evidence missing")
     if restricted:
@@ -267,13 +326,21 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
         # as their own proof.
         require(tier2_frozen is not None and tier2_frozen_sha256,
                 'tier2 validation requires the governed frozen plan and its digest')
+        _canonical_lane = _tier2_canonical_lane_id(tier2_frozen_sha256)
         _lane0 = plan.get('tier2_lane') or {}
         require(_lane0.get('frozen_plan_sha256') == tier2_frozen_sha256
                 and _lane0.get('plan_sha256') == tier2_frozen_sha256,
                 'tier2 lane frozen-plan digest does not match the governed plan')
-        require(_lane0.get('member_table_raw_sha256') == TIER2_APPROVED_TABLE_RAW_SHA256
+        require(_lane0.get('lane_id') == _canonical_lane,
+                'tier2 study lane ID is not the canonical governed lane')
+        require(_lane0.get('member_table_version') == TIER2_TABLE_VERSION
+                and _lane0.get('member_table_raw_sha256') == TIER2_APPROVED_TABLE_RAW_SHA256
                 and _lane0.get('member_table_canonical_digest') == TIER2_APPROVED_TABLE_DIGEST,
-                'tier2 lane member-table digests are not the approved pins')
+                'tier2 lane member-table version/digests are not the approved pins')
+        _gbp_task = docs[identity['source_id']]['tasks'][0]
+        require((_gbp_task.get('data') or {}).get('keyword')
+                == f"cid:{business['cid']}",
+                'tier2 GBP request identity does not bind the business CID')
         _fs0 = tier2_frozen.get('measurement_settings') or {}
         require(_lane0.get('settings_digest') == hashlib.sha256(
             json.dumps(_fs0, sort_keys=True).encode()).hexdigest(),
@@ -309,6 +376,7 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
             _want_kw=[q['query'] for q in tier2_frozen.get('query_selection') or []]
             require(demand_task.get('data',{}).get('keywords')==_want_kw and len(_want_kw)==17,'tier2 demand request is not the exact ordered 17 frozen queries')
             require(isinstance(demand_task.get('result'),list) and len(demand_task['result'])==17,'tier2 demand result does not support all 17 requested keywords')
+            require([(r.get('keyword') if isinstance(r,dict) else None) for r in demand_task['result']]==_want_kw,'tier2 demand result rows are not one supported result per requested keyword in order')
         nonempty(query.get('demand_scope'),'demand geography/time scope')
         nonempty(query.get('intent_assessment'),'intent assessment')
         nonempty(query.get('limitations'),'query limitations')
@@ -334,6 +402,10 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
                 _t2_task_ids.add(task['id'])
                 require(settings.get('os'),'tier2 study settings must bind planned OS')
                 require(data.get('os')==settings.get('os'),'tier2 pilot OS mismatch')
+                require(data.get('se_domain')==settings.get('se_domain'),'tier2 pilot se_domain mismatch')
+                require(data.get('depth')==settings.get('depth') and type(data.get('depth')) is int,'tier2 pilot depth mismatch')
+                require(data.get('location_coordinate')==f"{lat:.7f},{lng:.7f},{settings['zoom']}z",'tier2 pilot coordinate is not the exact governed request coordinate')
+                require(any(isinstance(r,dict) and isinstance(r.get('items'),list) and r['items'] and all(isinstance(i,dict) for i in r['items']) for r in task.get('result') or []),'tier2 pilot has no supported result evidence')
             require(data.get('depth')==settings['depth'],'pilot depth mismatch')
             require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
             points.add((lat,lng))
