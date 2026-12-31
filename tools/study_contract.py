@@ -405,7 +405,7 @@ def validate(path, now=None, tier2_approved_table=None, tier2_frozen=None,
                 require(data.get('se_domain')==settings.get('se_domain'),'tier2 pilot se_domain mismatch')
                 require(data.get('depth')==settings.get('depth') and type(data.get('depth')) is int,'tier2 pilot depth mismatch')
                 require(data.get('location_coordinate')==f"{lat:.7f},{lng:.7f},{settings['zoom']}z",'tier2 pilot coordinate is not the exact governed request coordinate')
-                require(any(isinstance(r,dict) and isinstance(r.get('items'),list) and r['items'] and all(isinstance(i,dict) for i in r['items']) for r in task.get('result') or []),'tier2 pilot has no supported result evidence')
+                require(any(isinstance(r,dict) and isinstance(r.get('items'),list) and r['items'] and all(isinstance(i,dict) for i in r['items']) and any({'type','title','cid','place_id','rating','reviews_count','latitude','longitude','address','category','domain','url','rank_group','rank_absolute'} & set(i) for i in r['items']) for r in task.get('result') or []),'tier2 pilot has no supported result evidence')
             require(data.get('depth')==settings['depth'],'pilot depth mismatch')
             require(task.get('result') and any(r.get('items') for r in task['result']),'empty pilot cannot establish intent')
             points.add((lat,lng))
